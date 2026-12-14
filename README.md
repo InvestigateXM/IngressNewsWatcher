@@ -9,6 +9,7 @@ A Python script that monitors the [Ingress](https://ingress.com/news) news blog 
 - Watches the [Ingress merch shop](https://ingressmerch.myshopify.com) (public Shopify `products.json` feed) for new products, price / stock / title / description changes, and removed products
 - Sends a **unified diff** as a `.txt` file attachment when an article is edited, showing exactly what changed with 3 lines of context
 - **Two-tier scan**: checks page 1 of the news blog every run (for fast detection of new posts) and performs a full scan of all pages once per hour
+- Guards against false edit alerts from incomplete page loads: a page missing its closing `</article>`/`</html>` is re-fetched, and any apparent edit is confirmed with a second fetch before it is reported
 - Robust against site CSS rebuilds — only fires on actual content changes, not navigation/footer/styling updates
 - Respects Telegram's rate limits (1 message/second enforced, automatic retry on 429)
 
@@ -78,3 +79,4 @@ Recurring events (First Saturday, Second Sunday) moving to their next date and e
 | `.env.example` | Credentials template |
 | `.env` | Your credentials (gitignored) |
 | `state.json` | Persisted article state (gitignored) |
+| `debug/` | Raw HTML of the last 20 incomplete article fetches, with response headers (gitignored) |

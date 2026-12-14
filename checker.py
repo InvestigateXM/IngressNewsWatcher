@@ -37,6 +37,9 @@ LOCK_FILE = Path(__file__).parent / ".lock"
 FULL_SCAN_INTERVAL = 3600  # seconds (1 hour)
 NEWS_FETCH_WORKERS = 10    # concurrent article fetches
 NON_ARTICLE_SLUGS = {"/news/events"}
+DEBUG_DIR = Path(__file__).parent / "debug"  # raw HTML of incomplete/unstable article fetches
+DEBUG_KEEP = 20            # newest debug dumps to keep
+CONFIRM_DELAY = 5          # seconds to wait before re-fetching an article that looks changed
 
 logging.basicConfig(
     level=logging.INFO,
@@ -270,7 +273,7 @@ def notify_new(url: str, title: str, source: str) -> None:
 
 
 def notify_edited(url: str, title: str, old_text: str, new_text: str, source: str, key: str) -> None:
-    log.info("EDITED [%s]: %s", source, url)
+    log.info("EDITED [%s]: %s (%d -> %d chars)", source, url, len(old_text), len(new_text))
 
     old_lines = [l + "\n" for l in old_text.splitlines()]
     new_lines = [l + "\n" for l in new_text.splitlines()]
@@ -722,19 +725,53 @@ def seconds_since(iso_ts: str | None) -> float:
         return float("inf")
 
 
+def _page_complete(raw: bytes) -> bool:
+    """True if the raw HTML contains the closing article and html tags.
+    lxml silently auto-closes a document that was cut off mid-transfer, so a truncated
+    page would otherwise parse fine and look like an article that lost its second half."""
+    lowered = raw.lower()
+    return b"</article>" in lowered and b"</html>" in lowered
+
+
+def _dump_debug(slug: str, reason: str, resp: requests.Response) -> None:
+    """Save the raw response of a suspicious fetch to debug/ so it can be inspected later."""
+    try:
+        DEBUG_DIR.mkdir(exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        name = f"{stamp}-{reason}-{re.sub(r'[^a-z0-9-]', '-', slug.lstrip('/'))}.html"
+        headers = "\n".join(f"{k}: {v}" for k, v in resp.headers.items())
+        (DEBUG_DIR / name).write_bytes(f"<!-- {resp.url}\n{headers}\n-->\n".encode() + resp.content)
+        for old in sorted(DEBUG_DIR.glob("*.html"))[:-DEBUG_KEEP]:
+            old.unlink()
+    except OSError as exc:
+        log.warning("(News Blog) Could not write debug dump for %s: %s", slug, exc)
+
+
 def _fetch_article(slug: str) -> tuple[str, str, str]:
     """Fetch and extract a single article. Runs in worker threads.
+    Retries once if the page arrives incomplete (cut off mid-transfer).
     Returns (title, content_hash, content_text), or raises RateLimitError / returns ("","","") on error."""
-    try:
+    for attempt in (1, 2):
         resp = fetch(f"{BASE_URL}{slug}")
-    except RateLimitError:
-        raise
-    if not resp:
-        log.warning("(News Blog) Skipping %s (fetch failed)", slug)
-        return "", "", ""
-    if resp.status_code != 200:
-        log.warning("(News Blog) Skipping %s (HTTP %d)", slug, resp.status_code)
-        return "", "", ""
+        if not resp:
+            log.warning("(News Blog) Skipping %s (fetch failed)", slug)
+            return "", "", ""
+        if resp.status_code != 200:
+            log.warning("(News Blog) Skipping %s (HTTP %d)", slug, resp.status_code)
+            return "", "", ""
+        if _page_complete(resp.content):
+            break
+        log.warning(
+            "(News Blog) Incomplete page for %s (attempt %d/2): %d bytes received, "
+            "Content-Length=%s, Transfer-Encoding=%s, Content-Encoding=%s",
+            slug, attempt, len(resp.content), resp.headers.get("Content-Length"),
+            resp.headers.get("Transfer-Encoding"), resp.headers.get("Content-Encoding"),
+        )
+        _dump_debug(slug, "incomplete", resp)
+        if attempt == 2:
+            log.warning("(News Blog) Skipping %s this run (page incomplete twice)", slug)
+            return "", "", ""
+        time.sleep(2)
     title, content_hash, content_text = extract_content(resp.text)
     if not content_hash:
         log.warning("(News Blog) Could not extract content from %s", slug)
@@ -831,6 +868,31 @@ def run() -> None:
             f"⚠️ <b>[Ingress News]</b> Rate limited by ingress.com for "
             f"{len(rate_limited_slugs)} article(s). They will be retried next run."
         )
+
+    # Confirm apparent edits with a second fetch before notifying, so a one-off bad response
+    # (e.g. a page cut off mid-transfer) doesn't produce a false "removed text" / "re-added text" pair.
+    suspects = [
+        slug for slug, (_, content_hash, _) in fetched.items()
+        if content_hash and slug in state["articles"]
+        and state["articles"][slug]["content_hash"] != content_hash
+    ]
+    if suspects:
+        log.info("(News Blog) %d article(s) look changed, re-fetching to confirm...", len(suspects))
+        time.sleep(CONFIRM_DELAY)
+    for slug in suspects:
+        try:
+            confirm = _fetch_article(slug)
+        except RateLimitError:
+            log.error("(News Blog) Rate limited confirming %s, will retry next run", slug)
+            del fetched[slug]
+            continue
+        if confirm[1] != fetched[slug][1]:
+            log.warning(
+                "(News Blog) Unstable content for %s (%d chars, then %d chars on re-fetch), "
+                "not reporting this run",
+                slug, len(fetched[slug][2]), len(confirm[2]),
+            )
+            del fetched[slug]
 
     log.info("(News Blog) Checking %d articles for changes...", len(fetched))
     now = now_iso()
