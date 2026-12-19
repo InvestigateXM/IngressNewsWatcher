@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 debug/
 server_history.jsonl
+.lock
