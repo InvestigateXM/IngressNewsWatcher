@@ -1112,9 +1112,10 @@ def client_upgrade(version: str, os_: int) -> bool | None:
 
 
 def _next_versions(v: str) -> list[str]:
-    """Likely next release numbers. Releases end in .1 (3.17.1, 3.18.1, 3.19.1), so x.y.0 isn't tried."""
+    """Likely next release numbers. Releases end in .1 (3.17.1, 3.18.1, 3.19.1), so x.y.0 isn't tried,
+    and major releases are too rare to guess."""
     a, b, c = (list(_version_key(v)) + [0, 0, 0])[:3]
-    return [f"{a}.{b}.{c + 1}", f"{a}.{b + 1}.1", f"{a + 1}.0.1"]
+    return [f"{a}.{b}.{c + 1}", f"{a}.{b + 1}.1"]
 
 
 def _prev_versions(v: str) -> list[str]:
@@ -1136,18 +1137,16 @@ def server_status_line(version: str) -> str:
     return f"\n🟡 Ingress servers accept this version on {', '.join(yes)} only."
 
 
-def check_client_upgrade(state: dict, full_scan: bool) -> None:
+def check_client_upgrade(state: dict) -> None:
     """Which app versions the Ingress servers accept, per OS. Notifies when a new version becomes accepted
     (a release is rolling out), when one is dropped (players on it must upgrade) and when an older one
     is accepted again (a forced upgrade was rolled back).
     Checked: the accepted versions, the App Store version, guesses for the next release, and the known
     release just before the oldest accepted one (so a rollback is noticed). Known releases are every
     version the App Store listed or the servers accepted.
-    Runs with the hourly full scan, and right away when the App Store shows a version not checked yet."""
+    Runs every minute (about 10 tiny requests)."""
     cu = state.setdefault("client_upgrade", {})
     app = state.get("app_store", {}).get("ingress_ios", {}).get("version", "")
-    if not (full_scan or "accepted" not in cu or (app and app not in cu.get("probed", []))):
-        return
     old = cu.get("accepted")
     accepted = {v for vs in (old or {}).values() for v in vs}
     releases = set(cu.get("releases", [])) | accepted | ({app} if app else set())
@@ -1698,7 +1697,7 @@ def run() -> None:
     # Support center, App Store, Betaspike and events are checked every run (single lightweight requests each)
     check_support_articles(state, baseline_mode)
     check_app_store(state, baseline_mode)
-    check_client_upgrade(state, full_scan)
+    check_client_upgrade(state)
     check_betaspike(state)
     check_events(state)
     check_shop(state)
