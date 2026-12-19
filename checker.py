@@ -13,7 +13,7 @@ import sys
 import time
 from html import escape, unescape
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urldefrag, urljoin
 
@@ -355,29 +355,135 @@ def send_document(caption: str, filename: str, content: bytes, mime: str = "text
 # Notifications
 # ---------------------------------------------------------------------------
 
-def archive(url: str) -> str:
-    """Ask the Wayback Machine to save url (Save Page Now 2, needs archive.org API keys in .env).
-    Returns a link to the capture closest to now, which becomes this capture once the Wayback Machine
-    has processed it, or "" if archiving is off or failed."""
+# Wayback Machine Save Page Now 2 (https://web.archive.org/save). Limits from the SPN2 API docs:
+# 7 captures/min and 30k/day per account, 5 captures per URL per day, job status kept ~1 hour.
+ARCHIVE_API = "https://web.archive.org/save"
+ARCHIVE_PER_RUN = 3          # submissions per run, ARCHIVE_SPACING apart: stays under 7/min
+ARCHIVE_SPACING = 10         # seconds between submissions
+ARCHIVE_PER_URL_DAY = 4      # stay under SPN2's 5 captures per URL per day
+ARCHIVE_MIN_GAP = 10 * 60    # never capture the same URL twice within this many seconds
+ARCHIVE_MAX_ATTEMPTS = 6     # transient failures (429, busy) before a URL is given up
+_ARCHIVE_RETRY = {"error:user-session-limit", "error:too-many-requests", "error:no-browsers-available",
+                  "error:celery", "error:internal-server-error", "error:service-unavailable", "error:cannot-fetch",
+                  "error:job-failed", "error:proxy-error", "error:browsing-timeout", "error:gateway-timeout",
+                  "error:read-timeout", "error:soft-time-limit-exceeded", "error:bad-gateway"}
+_archive: dict = {"queue": [], "history": {}, "jobs": []}  # replaced by state["archive"] in run()
+
+
+def _archive_auth() -> dict:
     keys = os.environ.get("ARCHIVE_ORG_ACCESS_KEY", ""), os.environ.get("ARCHIVE_ORG_SECRET_KEY", "")
-    if not all(keys):
+    return {"Accept": "application/json", "Authorization": f"LOW {keys[0]}:{keys[1]}"} if all(keys) else {}
+
+
+def _wayback(ts_iso: str, url: str) -> str:
+    """Link to the capture closest to ts_iso; it becomes ours once the Wayback Machine has processed it."""
+    return f"https://web.archive.org/web/{datetime.fromisoformat(ts_iso):%Y%m%d%H%M%S}/{url}"
+
+
+def archive_link(url: str) -> str:
+    """Queue url for the Wayback Machine (sent by process_archive_queue at the end of the run) and return
+    the link its capture will have. "" if archiving is off (no API keys) or the URL hit its daily limit."""
+    if not _archive_auth():
         return ""
+    for item in _archive["queue"]:
+        if item["url"] == url:
+            return _wayback(item["ts"], url)
+    recent = [t for t in _archive["history"].get(url, []) if seconds_since(t) < 86400]
+    if recent and seconds_since(recent[-1]) < ARCHIVE_MIN_GAP:
+        return _wayback(recent[-1], url)
+    if len(recent) >= ARCHIVE_PER_URL_DAY:
+        log.warning("(Archive) %s already captured %d times today, skipping", url, len(recent))
+        return ""
+    ts = now_iso()
+    _archive["queue"].append({"url": url, "ts": ts, "attempts": 0, "next": ts})
+    return _wayback(ts, url)
+
+
+def _archive_json(resp: requests.Response) -> dict:
     try:
-        r = requests.post("https://web.archive.org/save", timeout=30,
-                          headers={"Accept": "application/json", "Authorization": f"LOW {keys[0]}:{keys[1]}"},
-                          data={"url": url, "skip_first_archive": "1"})
-        body = r.json() if r.headers.get("Content-Type", "").startswith("application/json") else {}
-        if r.ok and body.get("job_id"):
-            log.info("Archive requested for %s (job %s)", url, body["job_id"])
-            return f"https://web.archive.org/web/{datetime.now(timezone.utc):%Y%m%d%H%M%S}/{url}"
-        log.warning("Archive request for %s failed: HTTP %d %s", url, r.status_code, body or r.text[:200])
-    except (requests.RequestException, ValueError) as exc:
-        log.warning("Archive request for %s failed: %s", url, exc)
-    return ""
+        body = resp.json()
+        return body if isinstance(body, dict) else {}
+    except ValueError:
+        return {}
+
+
+def process_archive_queue(state: dict) -> None:
+    """Check recent capture jobs, then submit up to ARCHIVE_PER_RUN queued URLs to Save Page Now,
+    backing off on 429 / busy errors as archive.org asks bots to."""
+    auth = _archive_auth()
+    if not auth:
+        return
+    arc = state["archive"]
+    for job in list(arc["jobs"])[:5]:
+        if seconds_since(job["at"]) > 50 * 60:  # status is only kept for about an hour
+            arc["jobs"].remove(job)
+            continue
+        try:
+            body = _archive_json(SESSION.get(f"{ARCHIVE_API}/status/{job['id']}", headers=auth, timeout=15))
+        except requests.RequestException as exc:
+            log.warning("(Archive) Status check failed for %s: %s", job["url"], exc)
+            continue
+        if body.get("status") == "success":
+            log.info("(Archive) Captured %s", _wayback(
+                datetime.strptime(body["timestamp"], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).isoformat(), job["url"])
+                if body.get("timestamp") else job["url"])
+            arc["jobs"].remove(job)
+        elif body.get("status") == "error":
+            log.warning("(Archive) Capture of %s failed: %s %s", job["url"], body.get("status_ext"), body.get("message"))
+            arc["jobs"].remove(job)
+
+    due = [q for q in arc["queue"] if seconds_since(q["next"]) >= 0][:ARCHIVE_PER_RUN]
+    if not due:
+        return
+    try:
+        slots = _archive_json(SESSION.get(f"{ARCHIVE_API}/status/user", params={"_t": int(time.time())},
+                                          headers=auth, timeout=15))
+    except requests.RequestException as exc:
+        log.warning("(Archive) Could not check capture slots: %s", exc)
+        return
+    if slots.get("available") == 0:
+        log.info("(Archive) No free capture slots, %d URL(s) wait for the next run", len(arc["queue"]))
+        return
+    for n, item in enumerate(due):
+        if n:
+            time.sleep(ARCHIVE_SPACING)
+        try:
+            resp = SESSION.post(ARCHIVE_API, headers=auth, timeout=30, data={
+                "url": item["url"], "skip_first_archive": "1",
+                "if_not_archived_within": f"{ARCHIVE_MIN_GAP}"})  # seconds; SPN2's default would be 1 hour
+            body, code = _archive_json(resp), resp.status_code
+        except requests.RequestException as exc:
+            body, code = {"status_ext": "error:read-timeout", "message": str(exc)}, 0
+        if body.get("job_id"):
+            log.info("(Archive) Submitted %s (job %s)", item["url"], body["job_id"])
+            arc["queue"].remove(item)
+            arc["history"].setdefault(item["url"], []).append(now_iso())
+            arc["jobs"].append({"id": body["job_id"], "url": item["url"], "at": now_iso()})
+            continue
+        ext = body.get("status_ext", "")
+        if code == 429 or code >= 500 or code == 0 or ext in _ARCHIVE_RETRY:
+            item["attempts"] += 1
+            if item["attempts"] >= ARCHIVE_MAX_ATTEMPTS:
+                log.warning("(Archive) Giving up on %s after %d attempts: %s", item["url"], item["attempts"], ext or code)
+                arc["queue"].remove(item)
+                continue
+            retry = resp.headers.get("Retry-After", "") if code else ""
+            wait = int(retry) if retry.isdigit() else 60 * 2 ** item["attempts"]
+            item["next"] = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat(timespec="seconds")
+            log.warning("(Archive) %s not accepted (%s), retrying in %ds", item["url"], ext or f"HTTP {code}", wait)
+            if code == 429:
+                break  # rate limited: stop for this run
+            continue
+        log.warning("(Archive) %s rejected: HTTP %d %s %s", item["url"], code, ext, body.get("message", resp.text[:200]))
+        arc["queue"].remove(item)
+    for url in list(arc["history"]):
+        arc["history"][url] = [t for t in arc["history"][url] if seconds_since(t) < 86400]
+        if not arc["history"][url]:
+            del arc["history"][url]
 
 
 def _archive_line(url: str) -> str:
-    link = archive(url)
+    link = archive_link(url)
     return f'\n🗄 <a href="{link}">Wayback Machine copy</a>' if link else ""
 
 
@@ -1367,6 +1473,8 @@ def _process_article(slug: str, title: str, content_hash: str, content_text: str
 def run() -> None:
     baseline_mode = not STATE_FILE.exists()
     state = load_state()
+    global _archive
+    _archive = state.setdefault("archive", {"queue": [], "history": {}, "jobs": []})
 
     if baseline_mode:
         log.info("No state.json found — baseline run, saving state without sending notifications")
@@ -1474,6 +1582,7 @@ def run() -> None:
     check_betaspike(state)
     check_events(state)
     check_shop(state)
+    process_archive_queue(state)
 
     if full_scan:
         state["last_full_scan"] = now_iso()

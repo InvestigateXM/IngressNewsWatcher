@@ -51,7 +51,7 @@ This crawls all pages and saves a `state.json` baseline. No notifications are se
 
 ## Notifications
 
-Article snapshots keep formatting (bold, strikethrough, highlights, links, images, merged table cells), so formatting-only edits are caught too. To also save each new or edited article in the Wayback Machine, put archive.org API keys ([get them here](https://archive.org/account/s3.php)) into `.env` as `ARCHIVE_ORG_ACCESS_KEY` / `ARCHIVE_ORG_SECRET_KEY`. Without keys, archiving is skipped (anonymous Save Page Now requests are refused from most server IPs).
+Article snapshots keep formatting (bold, strikethrough, highlights, links, images, merged table cells), so formatting-only edits are caught too. To also save each new or edited article in the Wayback Machine, put archive.org API keys ([get them here](https://archive.org/account/s3.php)) into `.env` as `ARCHIVE_ORG_ACCESS_KEY` / `ARCHIVE_ORG_SECRET_KEY`. Without keys, archiving is skipped (anonymous Save Page Now requests are refused from most server IPs). Submissions follow the Save Page Now 2 limits: they are queued in `state.json` and sent at most 3 per run, 10 s apart (SPN2 allows 7/min); each URL at most 4 times a day (SPN2 allows 5) and never twice within 10 minutes; `429` and busy errors back off exponentially (honouring `Retry-After`); job results are checked on later runs and failures logged.
 
 | Event | Message |
 |-------|---------|
