@@ -627,11 +627,20 @@ def check_events(state: dict) -> None:
 # Merch shop
 # ---------------------------------------------------------------------------
 
+SHOP_CLOSED_RECHECK_SECONDS = 30 * 60
+
+
+class ShopClosedError(RuntimeError):
+    """The storefront is password-protected: products.json answers 401 with an empty body."""
+
+
 def fetch_products() -> list[dict]:
     """Fetch all published products from the public Shopify products feed."""
     products = []
     for page in range(1, 21):
         resp = fetch(f"{SHOP_URL}/products.json?limit=250&page={page}")
+        if resp is not None and resp.status_code == 401:
+            raise ShopClosedError("Shop is password-protected (HTTP 401)")
         if not resp or resp.status_code != 200:
             raise RuntimeError(f"Failed to fetch shop products (page {page})")
         batch = resp.json().get("products", [])
@@ -656,10 +665,23 @@ def parse_product(p: dict) -> dict:
 
 
 def check_shop(state: dict) -> None:
-    """Notify on new products, price/stock/title/description changes, and removed products."""
+    """Notify on new products, price/stock/title/description changes, and removed products.
+    While the shop is closed, only probe every SHOP_CLOSED_RECHECK_SECONDS and notify on close/reopen."""
+    closed = state.get("shop_closed")
+    if closed and seconds_since(closed.get("last_check")) < SHOP_CLOSED_RECHECK_SECONDS:
+        return
     log.info("(Shop) Fetching products...")
     try:
         products = fetch_products()
+    except ShopClosedError:
+        if not closed:
+            log.info("CLOSED [Shop]: storefront is password-protected, rechecking every %d min",
+                     SHOP_CLOSED_RECHECK_SECONDS // 60)
+            send_message(f'🔒 <b>[Ingress Merch] Shop closed</b> (password-protected): {SHOP_URL}')
+            closed = {"since": now_iso()}
+        closed["last_check"] = now_iso()
+        state["shop_closed"] = closed
+        return
     except RateLimitError as exc:
         log.error("(Shop) Rate limited, skipping: %s", exc)
         return
@@ -669,6 +691,9 @@ def check_shop(state: dict) -> None:
     if not products:
         log.warning("(Shop) Feed returned no products, skipping")
         return
+    if state.pop("shop_closed", None):
+        log.info("REOPENED [Shop]")
+        send_message(f'🔓 <b>[Ingress Merch] Shop reopened:</b> {SHOP_URL}')
 
     current = {str(p["id"]): parse_product(p) for p in products}
 
