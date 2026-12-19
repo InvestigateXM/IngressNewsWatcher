@@ -5,7 +5,7 @@ import json, tempfile
 from pathlib import Path
 
 checker.time.sleep = lambda s: None
-checker.HISTORY_FILE = Path(tempfile.mkdtemp()) / "server_history.jsonl"
+checker.HISTORY_FILE = Path(tempfile.mkdtemp()) / "version_history.jsonl"
 sent = []
 checker.send_message = sent.append
 accepted = {"3.18.1", "3.19.1"}          # what the fake server accepts (or {1: Android set, 2: iOS set})

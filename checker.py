@@ -1073,6 +1073,8 @@ def check_app_store(state: dict, baseline_mode: bool = False) -> None:
             "last_changed": now,
         })
         notify_app_update(version, release_date, notes, store_url, server_line=server_status_line(version))
+        _history([{"time": now, "platform": "iOS", "version": version, "event": "app_store_released",
+                   "published": release_date}])
     elif stored["release_notes_hash"] != notes_hash:
         log.info("(App Store) Release notes revised for v%s", version)
         state["app_store"]["ingress_ios"].update({
@@ -1137,9 +1139,18 @@ def server_status_line(version: str) -> str:
     return f"\n🟡 Ingress servers accept this version on {', '.join(yes)} only."
 
 
-# server version changes, one JSON object per line: {"time", "platform", "version", "event"}, for charts
-HISTORY_FILE = Path(__file__).parent / "server_history.jsonl"
-# event names in HISTORY_FILE; "baseline" marks the versions found on the first run
+# app version timeline, one JSON object per line: {"time", "platform", "version", "event"}, for charts.
+# Server events below ("baseline" marks the versions found on the first run); store events:
+# "app_store_released", "play_rollout_started" and "play_released" (these also have "published")
+HISTORY_FILE = Path(__file__).parent / "version_history.jsonl"
+
+
+def _history(entries: list[dict]) -> None:
+    if entries:
+        with HISTORY_FILE.open("a", encoding="utf-8") as f:
+            f.writelines(json.dumps(e) + "\n" for e in entries)
+
+
 HISTORY_EVENTS = {"new": "accepted", "older": "accepted_older", "back": "rollback",
                   "dropped": "forced", "pulled": "pulled"}
 
@@ -1252,13 +1263,95 @@ def check_client_upgrade(state: dict) -> None:
     else:
         log.info("(Servers) Baseline saved: %s", "; ".join(f"{n} {', '.join(vs)}" for n, vs in now.items()))
         history += [{"time": checked, "platform": n, "version": v, "event": "baseline"} for n in names for v in now[n]]
-    if history:
-        with HISTORY_FILE.open("a", encoding="utf-8") as f:
-            f.writelines(json.dumps(e) + "\n" for e in history)
+    _history(history)
     for n in names:
         releases[n] |= set(now[n])
     cu.update({"accepted": now, "releases": {n: sorted(releases[n], key=key) for n in names},
                "pulled": {n: sorted(pulled[n], key=key) for n in names}, "probed": probe, "checked": checked})
+
+
+# ---------------------------------------------------------------------------
+# Google Play: public listing of the Android app
+# ---------------------------------------------------------------------------
+
+PLAY_URL = "https://play.google.com/store/apps/details?id=com.nianticproject.ingress&hl=en_US&gl=US"
+PLAY_INTERVAL = 10 * 60  # seconds; the page is ~200 KB compressed
+_PLAY_VERSION = re.compile(r'\[\[\["(\d+(?:\.\d+)+)"\]\]')
+_PLAY_NOTES = re.compile(r'\[null,\[null,"((?:[^"\\]|\\.)*)"\]\],\[\["[A-Z][a-z]{2} \d')
+_PLAY_UPDATED = re.compile(r'\[\["([A-Z][a-z]{2} \d{1,2}, \d{4})",\[(\d+),')
+
+
+def _utc(ts: int) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def check_play_store(state: dict) -> None:
+    """The public Google Play listing (seen logged out) shows the version everyone gets, not one in a
+    staged rollout, while "Updated on" moves as soon as a release is published. So: "Updated on" changes
+    with the same version = a staged rollout probably started; a new version shown = the rollout finished.
+    Rollout percentages are only visible to the developer. Checked every PLAY_INTERVAL; no official API, so
+    the data is read from the page (a layout change is logged, never reported as an update)."""
+    stored = state.get("play_store")
+    if stored and seconds_since(stored.get("checked")) < PLAY_INTERVAL:
+        return
+    log.info("(Play Store) Fetching the Ingress listing...")
+    try:
+        resp = fetch(PLAY_URL)
+    except RateLimitError as exc:
+        log.error("(Play Store) Rate limited, skipping: %s", exc)
+        return
+    if not resp or resp.status_code != 200:
+        log.warning("(Play Store) Failed to fetch the listing (HTTP %s)", resp.status_code if resp is not None else "none")
+        return
+    v, u = _PLAY_VERSION.search(resp.text), _PLAY_UPDATED.search(resp.text)
+    if not v or not u:
+        log.warning("(Play Store) Version or update date not found (page layout changed?), skipping")
+        return
+    n = _PLAY_NOTES.search(resp.text)
+    version, updated = v.group(1), int(u.group(2))
+    notes = escape(json.loads(f'"{n.group(1)}"'), quote=False).replace("&lt;br&gt;", "\n") if n else ""
+    now = now_iso()
+    android = state.get("client_upgrade", {}).get("accepted", {}).get("Android", [])
+    newer = [x for x in android if _version_key(x) > _version_key(version)]  # servers ahead: a rollout is on
+    if stored is None:
+        state["play_store"] = {"version": version, "updated": updated, "notes": notes, "checked": now,
+                               "rollout_started": updated if newer else None}
+        log.info("(Play Store) Baseline saved: v%s, updated %s%s", version, _utc(updated),
+                 f" (rollout of v{newer[-1]} under way)" if newer else "")
+        return
+    stored["checked"] = now
+    link = f'<a href="{PLAY_URL}">View on Google Play</a>'
+    if _version_key(version) < _version_key(stored["version"]) or updated < stored["updated"]:
+        log.warning("(Play Store) Ignoring stale listing v%s (%s), have v%s (%s)",
+                    version, _utc(updated), stored["version"], _utc(stored["updated"]))
+    elif version != stored["version"]:
+        log.info("NEW [Play Store]: v%s -> v%s", stored["version"], version)
+        since = stored.get("rollout_started")
+        days = (int(time.time()) - since) // 86400 if since else 0
+        since_line = f"\nStaged rollout since {_utc(since)} ({days} day{'s' * (days != 1)})" if since else ""
+        send_message(f"📱 <b>[Ingress Android]</b> <b>v{version}</b> is now available to everyone on Google Play "
+                     f"(published {_utc(updated)}) — {link}{since_line}{server_status_line(version)}\n\n"
+                     f"{notes or 'No release notes provided.'}"[:4096])
+        _history([{"time": now, "platform": "Android", "version": version, "event": "play_released",
+                   "published": _utc(updated)}])
+        stored.update({"version": version, "updated": updated, "notes": notes, "rollout_started": None})
+    elif updated != stored["updated"]:
+        log.info("NEW [Play Store]: listing updated %s, still v%s", _utc(updated), version)
+        hint = (f"\nVersions newer than v{version} the Ingress servers accept on Android: "
+                + ", ".join("v" + x for x in newer)) if newer else ""
+        send_message(f"📱 <b>[Ingress Android]</b> A Play Store update was published on <b>{_utc(updated)}</b>, "
+                     f"but the public listing still shows <b>v{version}</b>: a staged rollout has probably started — "
+                     f"{link}{hint}")
+        _history([{"time": now, "platform": "Android", "version": newer[-1] if newer else None,
+                   "event": "play_rollout_started", "published": _utc(updated)}])
+        stored.update({"updated": updated, "rollout_started": stored.get("rollout_started") or updated})
+    elif notes != stored["notes"]:
+        log.info("(Play Store) Release notes revised for v%s", version)
+        send_message(f"📱 <b>[Ingress Android]</b> Release notes revised for <b>v{version}</b> — {link}\n\n"
+                     f"{notes or 'No release notes provided.'}\n\n\n<b>Previous notes:</b>\n{stored['notes']}"[:4096])
+        stored["notes"] = notes
+    else:
+        log.info("(Play Store) No change: v%s, updated %s", version, _utc(updated))
 
 
 # ---------------------------------------------------------------------------
@@ -1755,6 +1848,7 @@ def run() -> None:
     check_support_articles(state, baseline_mode)
     check_app_store(state, baseline_mode)
     check_client_upgrade(state)
+    check_play_store(state)
     check_betaspike(state)
     check_events(state)
     check_shop(state)

@@ -4,5 +4,5 @@ venv/
 __pycache__/
 *.pyc
 debug/
-server_history.jsonl
+version_history.jsonl
 .lock

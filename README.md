@@ -4,6 +4,7 @@ A Python script that watches Ingress sources for changes and sends Telegram noti
 
 - the [Ingress news blog](https://ingress.com/news) and the [Ingress Support Center](https://support.ingress.com): new, edited and removed articles
 - the iOS App Store: new Ingress versions and revised release notes
+- Google Play: staged rollouts starting, new versions available to everyone, revised release notes
 - the Ingress servers: which app versions they accept, per platform (rollouts, forced upgrades, pulled versions, rollbacks)
 - the [in-game events calendar](https://prod-ingress.ingress.com/plfe/events)
 - the [Ingress merch shop](https://ingressmerch.myshopify.com)
@@ -86,13 +87,18 @@ This crawls all pages and saves a `state.json` baseline. No notifications are se
 
 Source is either `Ingress News` or `Support Center`. When the snapshot format changes in a script update, stored snapshots are re-taken silently on the next run instead of being reported as edits.
 
-### App Store and Ingress servers
+### App Store, Google Play and Ingress servers
 
 | Event | Message |
 |-------|---------|
 | New iOS version on the App Store | 📱 `[Ingress iOS] New update available:` with version, date, store link, release notes and whether the Ingress servers already accept it (🟢 both platforms / 🟡 one platform only / ⏳ not yet). Long release notes come as a `.txt` file |
 | Release notes revised | 📱 `[Ingress iOS] Release notes revised` with the new and the previous notes |
+| Google Play update published, listing still shows the old version | 📱 `[Ingress Android] A Play Store update was published on …`: a staged rollout has probably started; with the publish time and the newer versions the servers already accept on Android |
+| New version on Google Play | 📱 `[Ingress Android] vX is now available to everyone` (rollout finished) with publish time, since when it was rolling out, whether the servers accept it, and the release notes |
+| Google Play release notes revised | 📱 `[Ingress Android] Release notes revised` with the new and the previous notes |
 | Accepted app versions changed | 📲 `[Ingress Servers] App versions changed`, `New version pulled` or `Forced upgrade rolled back`, with one line per change and the versions accepted now (see below) |
+
+**Google Play.** There is no public API and the rollout percentage is only visible to the developer. But the public listing (seen logged out) shows the version everyone gets, not one in a staged rollout, while its "Updated on" time moves as soon as a release is published. So "Updated on" changing with the same version means a staged rollout probably started, and a new version shown means it finished. The listing is checked every 10 minutes (the page is ~200 KB); the data is read from the page, so a layout change is logged, never reported as an update.
 
 **Server version check.** The servers answer whether an app version must be upgraded (`client_upgrade`, see [docs/client-upgrade-spec.md](docs/client-upgrade-spec.md)). Every minute the script asks about a small set of versions on both Android and iOS:
 
@@ -113,11 +119,11 @@ Each platform is tracked on its own, since Android and iOS releases can differ (
 
 Each line says `(Android and iOS)` or `(Android only)` / `(iOS only)`; the title says so too when only one platform changed, and "Accepted now" lists each platform separately when they differ. A change is only reported if a second request a few seconds later agrees, and a run with a failed request changes nothing. The first run saves a silent baseline and keeps looking until nothing new turns up.
 
-Every change is appended to `server_history.jsonl`, one JSON object per line, for later charts:
+Every server change, App Store release and Google Play rollout start / release is appended to `version_history.jsonl`, one JSON object per line, for later charts:
 ```json
 {"time": "2026-12-19T09:29:19+00:00", "platform": "Android", "version": "3.20.1", "event": "pulled"}
 ```
-Events: `baseline` (versions found on the first run), `accepted`, `accepted_older`, `forced`, `pulled`, `rollback`. Times are UTC.
+Server events: `baseline` (versions found on the first run), `accepted`, `accepted_older`, `forced`, `pulled`, `rollback`. Store events: `app_store_released`, `play_rollout_started` (version: the newest version the servers accept on Android, if any) and `play_released`; these also have a `published` time from the store. Times are UTC.
 
 ### Events, shop and Betaspike
 
@@ -157,7 +163,7 @@ Each prints `ok` when it passes.
 | `.env.example` | Credentials template |
 | `.env` | Your credentials (gitignored) |
 | `state.json` | Snapshots and state of every source, plus the archive queue (gitignored) |
-| `server_history.jsonl` | History of server-accepted app versions (gitignored) |
+| `version_history.jsonl` | Timeline of server-accepted app versions and store releases (gitignored) |
 | `debug/` | Raw HTML and response headers of the last 20 incomplete or article-less page fetches (gitignored) |
 | `.lock` | Lock file against overlapping runs (gitignored) |
 | `docs/client-upgrade-spec.md` | Notes on the `client_upgrade` server endpoint |

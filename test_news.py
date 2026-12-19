@@ -47,7 +47,7 @@ assert any("noarticle" in p.name for p in checker.DEBUG_DIR.iterdir())
 sent = []
 checker.notify_edited = lambda *a, **k: sent.append(a)
 checker.crawl_listing = lambda full: (["/news/x"], 1)
-for name in ("check_support_articles", "check_app_store", "check_events", "check_shop", "check_betaspike", "check_client_upgrade"):
+for name in ("check_support_articles", "check_app_store", "check_events", "check_shop", "check_betaspike", "check_client_upgrade", "check_play_store"):
     setattr(checker, name, lambda *a: None)
 checker.STATE_FILE = Path(tempfile.mkdtemp()) / "state.json"
 _, h_full, t_full = checker.extract_content(FULL)
