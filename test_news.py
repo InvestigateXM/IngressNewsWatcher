@@ -38,6 +38,11 @@ assert any(checker.DEBUG_DIR.iterdir())
 serve(CUT, CUT)
 assert checker._fetch_article("/news/x") == ("", "", "")
 
+# Complete page without the article element: skipped and dumped for inspection
+serve("<html><body><article>Something went wrong</article></body></html>")
+assert checker._fetch_article("/news/x") == ("", "", "")
+assert any("noarticle" in p.name for p in checker.DEBUG_DIR.iterdir())
+
 # Full run: a change that doesn't survive the confirmation re-fetch is not notified
 sent = []
 checker.notify_edited = lambda *a: sent.append(a)

@@ -87,6 +87,8 @@ def fetch(url: str, method: str = "GET") -> requests.Response | None:
             log.warning("Request failed for %s: %s", url, exc)
             return None
         if resp.status_code != 429:
+            if resp.status_code >= 400:
+                log.warning("HTTP %d for %s", resp.status_code, url)
             return resp
         retry_after = int(resp.headers.get("Retry-After", 5 * attempt))
         log.warning("Rate limited by server (attempt %d/3), backing off %ds: %s", attempt, retry_after, url)
@@ -447,7 +449,7 @@ def check_app_store(state: dict, baseline_mode: bool = False) -> None:
         log.error("(App Store) Rate limited, skipping: %s", exc)
         return
     if not resp or resp.status_code != 200:
-        log.warning("(App Store) Failed to fetch iTunes data (HTTP %s)", resp.status_code if resp else "none")
+        log.warning("(App Store) Failed to fetch iTunes data (HTTP %s)", resp.status_code if resp is not None else "none")
         return
 
     try:
@@ -576,7 +578,7 @@ def check_events(state: dict) -> None:
         log.error("(Events) Rate limited, skipping: %s", exc)
         return
     if not resp or resp.status_code != 200:
-        log.warning("(Events) Failed to fetch events (HTTP %s)", resp.status_code if resp else "none")
+        log.warning("(Events) Failed to fetch events (HTTP %s)", resp.status_code if resp is not None else "none")
         return
 
     # The page sends no Content-Type, so hand bs4 the raw bytes rather than a guessed decode
@@ -778,7 +780,7 @@ def _fetch_article(slug: str) -> tuple[str, str, str]:
     Returns (title, content_hash, content_text), or raises RateLimitError / returns ("","","") on error."""
     for attempt in (1, 2):
         resp = fetch(f"{BASE_URL}{slug}")
-        if not resp:
+        if resp is None:
             log.warning("(News Blog) Skipping %s (fetch failed)", slug)
             return "", "", ""
         if resp.status_code != 200:
@@ -799,7 +801,8 @@ def _fetch_article(slug: str) -> tuple[str, str, str]:
         time.sleep(2)
     title, content_hash, content_text = extract_content(resp.text)
     if not content_hash:
-        log.warning("(News Blog) Could not extract content from %s", slug)
+        log.warning("(News Blog) Could not extract content from %s (%d bytes)", slug, len(resp.content))
+        _dump_debug(slug, "noarticle", resp)
         return "", "", ""
     return title, content_hash, content_text
 
