@@ -1275,7 +1275,6 @@ def check_client_upgrade(state: dict) -> None:
 # ---------------------------------------------------------------------------
 
 PLAY_URL = "https://play.google.com/store/apps/details?id=com.nianticproject.ingress&hl=en_US&gl=US"
-PLAY_INTERVAL = 10 * 60  # seconds; the page is ~200 KB compressed
 _PLAY_VERSION = re.compile(r'\[\[\["(\d+(?:\.\d+)+)"\]\]')
 _PLAY_NOTES = re.compile(r'\[null,\[null,"((?:[^"\\]|\\.)*)"\]\],\[\["[A-Z][a-z]{2} \d')
 _PLAY_UPDATED = re.compile(r'\[\["([A-Z][a-z]{2} \d{1,2}, \d{4})",\[(\d+),')
@@ -1289,11 +1288,9 @@ def check_play_store(state: dict) -> None:
     """The public Google Play listing (seen logged out) shows the version everyone gets, not one in a
     staged rollout, while "Updated on" moves as soon as a release is published. So: "Updated on" changes
     with the same version = a staged rollout probably started; a new version shown = the rollout finished.
-    Rollout percentages are only visible to the developer. Checked every PLAY_INTERVAL; no official API, so
+    Rollout percentages are only visible to the developer. Checked every run (~200 KB); no official API, so
     the data is read from the page (a layout change is logged, never reported as an update)."""
     stored = state.get("play_store")
-    if stored and seconds_since(stored.get("checked")) < PLAY_INTERVAL:
-        return
     log.info("(Play Store) Fetching the Ingress listing...")
     try:
         resp = fetch(PLAY_URL)

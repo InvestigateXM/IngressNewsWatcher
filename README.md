@@ -98,7 +98,7 @@ Source is either `Ingress News` or `Support Center`. When the snapshot format ch
 | Google Play release notes revised | 📱 `[Ingress Android] Release notes revised` with the new and the previous notes |
 | Accepted app versions changed | 📲 `[Ingress Servers] App versions changed`, `New version pulled` or `Forced upgrade rolled back`, with one line per change and the versions accepted now (see below) |
 
-**Google Play.** There is no public API and the rollout percentage is only visible to the developer. But the public listing (seen logged out) shows the version everyone gets, not one in a staged rollout, while its "Updated on" time moves as soon as a release is published. So "Updated on" changing with the same version means a staged rollout probably started, and a new version shown means it finished. The listing is checked every 10 minutes (the page is ~200 KB); the data is read from the page, so a layout change is logged, never reported as an update.
+**Google Play.** There is no public API and the rollout percentage is only visible to the developer. But the public listing (seen logged out) shows the version everyone gets, not one in a staged rollout, while its "Updated on" time moves as soon as a release is published. So "Updated on" changing with the same version means a staged rollout probably started, and a new version shown means it finished. The listing is checked every minute (the page is ~200 KB); the data is read from the page, so a layout change is logged, never reported as an update.
 
 **Server version check.** The servers answer whether an app version must be upgraded (`client_upgrade`, see [docs/client-upgrade-spec.md](docs/client-upgrade-spec.md)). Every minute the script asks about a small set of versions on both Android and iOS:
 

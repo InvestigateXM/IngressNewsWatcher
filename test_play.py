@@ -27,7 +27,6 @@ state = {"client_upgrade": {"accepted": {"Android": ["3.18.1"]}}}
 
 def run(**kw):
     page.update(kw)
-    state.get("play_store", {}).pop("checked", None)  # skip the 10-minute wait
     checker.check_play_store(state)
 
 
@@ -36,11 +35,6 @@ run(version="3.18.1", date="Dec 4, 2026", ts=1796400000, notes="Fixes<br>• Mis
 assert not sent and state["play_store"]["version"] == "3.18.1" and state["play_store"]["notes"] == "Fixes\n• Mission maps"
 assert state["play_store"]["rollout_started"] is None
 state["client_upgrade"]["accepted"]["Android"].append("3.19.1")  # the servers accept the next version
-
-# Within 10 minutes: no request at all
-page["version"] = "9.9.9"
-checker.check_play_store(state)
-assert state["play_store"]["version"] == "3.18.1"
 
 # "Updated on" moves, same version: staged rollout started, with the newer server-accepted version as a hint
 run(version="3.18.1", date="Dec 18, 2026", ts=1797613789)
