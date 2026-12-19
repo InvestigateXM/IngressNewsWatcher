@@ -1,7 +1,11 @@
 """Offline check for the server app-version check: python test_servers.py"""
 import checker
 
+import json, tempfile
+from pathlib import Path
+
 checker.time.sleep = lambda s: None
+checker.HISTORY_FILE = Path(tempfile.mkdtemp()) / "server_history.jsonl"
 sent = []
 checker.send_message = sent.append
 accepted = {"3.18.1", "3.19.1"}          # what the fake server accepts (or {1: Android set, 2: iOS set})
@@ -116,6 +120,7 @@ assert "Forced upgrade rolled back (iOS only)</b>" in sent[-1] and "v3.18.1</b> 
 
 # A new version accepted early, then pulled again before any older version was forced out
 sent.clear()
+checker.HISTORY_FILE.unlink()
 state = {"app_store": {"ingress_ios": {"version": "3.19.1"}}}
 accepted = {"3.18.1", "3.19.1"}
 checker.check_client_upgrade(state)
@@ -124,9 +129,9 @@ checker.check_client_upgrade(state)
 accepted = {"3.18.1", "3.19.1"}
 checker.check_client_upgrade(state)
 assert "New version pulled</b>" in sent[-1] and "v3.20.1</b> is no longer accepted (Android and iOS), while older" in sent[-1], sent
-assert "must upgrade" not in sent[-1] and "3.20.1" not in state["client_upgrade"]["releases"]["Android"]
+assert "must upgrade" not in sent[-1] and state["client_upgrade"]["pulled"] == {"Android": ["3.20.1"], "iOS": ["3.20.1"]}
 checker.check_client_upgrade(state)
-assert "3.20.1" in state["client_upgrade"]["probed"], state["client_upgrade"]["probed"]  # still watched
+assert {"3.20.1", "3.20.2"} <= set(state["client_upgrade"]["probed"]), state["client_upgrade"]["probed"]  # still watched, fix guessed
 accepted = {"3.18.1", "3.19.1", "3.20.1"}
 checker.check_client_upgrade(state)
 assert "v3.20.1</b> is now accepted (Android and iOS)" in sent[-1] and "rolled back" not in sent[-1], sent
@@ -137,7 +142,8 @@ checker.check_client_upgrade(state)
 assert "New version pulled (Android only)</b>" in sent[-1], sent
 
 # History: every change with time, platform, version and event
-h = state["client_upgrade"]["history"]
+h = [json.loads(line) for line in checker.HISTORY_FILE.read_text().splitlines()]
+assert "history" not in state["client_upgrade"]
 assert all(set(e) == {"time", "platform", "version", "event"} and e["time"].endswith("+00:00") for e in h), h
 assert [(e["platform"], e["version"], e["event"]) for e in h] == [
     ("Android", "3.18.1", "baseline"), ("Android", "3.19.1", "baseline"),
@@ -146,6 +152,64 @@ assert [(e["platform"], e["version"], e["event"]) for e in h] == [
     ("Android", "3.20.1", "pulled"), ("iOS", "3.20.1", "pulled"),
     ("Android", "3.20.1", "accepted"), ("iOS", "3.20.1", "accepted"),
     ("Android", "3.20.1", "pulled")], h
+
+def fresh(acc, app="3.19.1"):
+    global accepted, state
+    sent.clear()
+    state, accepted = {"app_store": {"ingress_ios": {"version": app}}}, acc
+    checker.check_client_upgrade(state)
+    return state
+
+# A gap: 3.18.1 still accepted, 3.19.1 blocked, 3.20.1 accepted. The gap stays watched; its return is a rollback
+fresh({"3.18.1", "3.19.1"})
+accepted = {"3.18.1", "3.20.1"}
+checker.check_client_upgrade(state)
+assert "v3.19.1</b> is no longer accepted (Android and iOS): players on it must upgrade" in sent[-1], sent
+assert "v3.20.1</b> is now accepted" in sent[-1], sent
+checker.check_client_upgrade(state)
+assert "3.19.1" in state["client_upgrade"]["probed"], state["client_upgrade"]["probed"]
+accepted = {"3.18.1", "3.19.1", "3.20.1"}
+checker.check_client_upgrade(state)
+assert "v3.19.1</b> is accepted again" in sent[-1] and "rolled back" in sent[-1], sent
+
+# Two new versions pulled at once: both stay watched, a return counts as new
+fresh({"3.19.1", "3.20.1", "3.21.1"})
+accepted = {"3.19.1"}
+checker.check_client_upgrade(state)
+assert sent[-1].count("while older versions still are") == 2, sent
+checker.check_client_upgrade(state)
+assert {"3.20.1", "3.21.1"} <= set(state["client_upgrade"]["probed"]), state["client_upgrade"]["probed"]
+accepted = {"3.19.1", "3.21.1"}
+checker.check_client_upgrade(state)
+assert "v3.21.1</b> is now accepted (Android and iOS)" in sent[-1] and "rolled back" not in sent[-1], sent
+assert state["client_upgrade"]["pulled"]["iOS"] == ["3.20.1"]
+
+# App Store ahead of the servers: an older hotfix is a normal new version, not "although a newer one is"
+fresh({"3.19.1"}, app="3.20.1")
+accepted = {"3.19.1", "3.19.2"}
+checker.check_client_upgrade(state)
+assert "v3.19.2</b> is now accepted (Android and iOS)\n" in sent[-1] and "although" not in sent[-1], sent
+assert "3.20.1" not in state["client_upgrade"]["releases"]["iOS"]
+
+# Everything blocked on a platform (forced to a version we can't guess); the App Store version finds it
+fresh({"3.19.1"})
+accepted = {1: {"3.19.1"}, 2: {"3.21.3"}}
+checker.check_client_upgrade(state)
+assert "v3.19.1</b> is no longer accepted (iOS only): players on it must upgrade" in sent[-1], sent
+assert "• iOS: none of the checked versions" in sent[-1], sent
+state["app_store"]["ingress_ios"]["version"] = "3.21.3"
+checker.check_client_upgrade(state)
+assert "v3.21.3</b> is now accepted (iOS only)" in sent[-1], sent
+
+# An odd App Store version string is not sent to the servers
+fresh({"3.19.1"})
+state["app_store"]["ingress_ios"]["version"] = "3.20"
+checker.check_client_upgrade(state)
+assert "3.20" not in state["client_upgrade"]["probed"] and not sent
+
+# The first run keeps looking until nothing new turns up: no later "new version" for one already accepted
+fresh({"3.19.1", "3.20.1", "3.21.1"})
+assert state["client_upgrade"]["accepted"]["Android"] == ["3.19.1", "3.20.1", "3.21.1"], state["client_upgrade"]
 
 # App Store message line
 accepted = {"3.22.1"}

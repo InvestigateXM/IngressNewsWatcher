@@ -1137,50 +1137,61 @@ def server_status_line(version: str) -> str:
     return f"\n🟡 Ingress servers accept this version on {', '.join(yes)} only."
 
 
-# event names in state["client_upgrade"]["history"]; "baseline" marks the versions found on the first run
+# server version changes, one JSON object per line: {"time", "platform", "version", "event"}, for charts
+HISTORY_FILE = Path(__file__).parent / "server_history.jsonl"
+# event names in HISTORY_FILE; "baseline" marks the versions found on the first run
 HISTORY_EVENTS = {"new": "accepted", "older": "accepted_older", "back": "rollback",
                   "dropped": "forced", "pulled": "pulled"}
 
 
 def check_client_upgrade(state: dict) -> None:
     """Which app versions the Ingress servers accept, per platform. Notifies when a new version becomes
-    accepted (a release is rolling out), when one is dropped (players on it must upgrade) and when an
-    older one is accepted again (a forced upgrade was rolled back). Platforms are tracked separately:
-    releases can differ (Android-only bugfixes, a version skipped on one platform).
-    Checked, per platform: the accepted versions, guesses for the next release from that platform's
-    newest version, and its known release just before its oldest accepted one (so a rollback is noticed).
-    Known releases per platform are every version the servers accepted there (iOS: also the App Store
-    version). All checked versions are asked on both platforms. Runs every minute (about 10-16 tiny requests)."""
+    accepted (a release is rolling out), when one is dropped (players on it must upgrade), when the newest
+    one is dropped while older ones still work (pulled) and when an older one is accepted again (a forced
+    upgrade was rolled back). Platforms are tracked separately: releases can differ (Android-only
+    bugfixes, a version skipped on one platform). Every change is appended to HISTORY_FILE.
+    Known releases per platform are the versions the servers ever accepted there. Checked, per platform:
+    the accepted versions and every known release above the oldest of them (gaps, pulled versions),
+    guesses for the next release from the newest known one, the known release just before the oldest
+    accepted one (so a rollback is noticed) and the App Store version. All checked versions are asked on
+    both platforms. Runs every minute (about 12-16 tiny requests)."""
     cu = state.setdefault("client_upgrade", {})
     app = state.get("app_store", {}).get("ingress_ios", {}).get("version", "")
+    app = app if re.fullmatch(r"\d+\.\d+\.\d+", app) else ""  # an odd string could get an odd answer forever
     old = cu.get("accepted")
     names = list(UPGRADE_OS.values())
+    key = _version_key
     releases = {n: set(cu.get("releases", {}).get(n, [])) | set((old or {}).get(n, [])) for n in names}
-    if app:
-        releases["iOS"].add(app)
-    seed = {v for rs in releases.values() for v in rs}
+    pulled = {n: set(cu.get("pulled", {}).get(n, [])) for n in names}  # newest versions blocked again
+    seed = {v for rs in releases.values() for v in rs} | ({app} if app else set())
     if not seed:
         return
-    probe = set(seed if old is None else ())
-    for n in names:
-        accepted = set((old or {}).get(n, [])) or releases[n] or seed  # a platform with nothing known yet borrows
-        probe |= accepted | ({app} if app else set())
-        probe |= set(_next_versions(max(accepted | releases[n], key=_version_key)))
-        oldest = min(accepted, key=_version_key)
-        earlier = [r for r in releases[n] if _version_key(r) < _version_key(oldest)]
-        probe |= {max(earlier, key=_version_key)} if earlier else set(_prev_versions(oldest))
-    probe = sorted(probe, key=_version_key)
-    log.info("(Servers) Checking which app versions are accepted: %s", ", ".join(probe))
-    results = {}
-    for os_, name in UPGRADE_OS.items():
-        for v in probe:
-            results[(v, name)] = client_upgrade(v, os_)
-            if results[(v, name)] is None:
-                log.warning("(Servers) Skipping this run, no state change")
-                return
-    now = {name: [v for v in probe if results[(v, name)]] for name in names}
+    # the first run repeats until it finds nothing new, so versions already further ahead aren't reported later
+    for _ in range(5 if old is None else 1):
+        probe = set(seed if old is None else ()) | ({app} if app else set())
+        for n in names:
+            accepted = set((old or {}).get(n, [])) or releases[n] or seed  # a platform with nothing known yet borrows
+            oldest = min(accepted, key=key)
+            probe |= accepted | {r for r in releases[n] if key(r) >= key(oldest)}
+            probe |= set(_next_versions(max(accepted | releases[n], key=key)))
+            earlier = [r for r in releases[n] if key(r) < key(oldest)]
+            probe |= {max(earlier, key=key)} if earlier else set(_prev_versions(oldest))
+        probe = sorted(probe, key=key)
+        log.info("(Servers) Checking which app versions are accepted: %s", ", ".join(probe))
+        results = {}
+        for os_, name in UPGRADE_OS.items():
+            for v in probe:
+                results[(v, name)] = client_upgrade(v, os_)
+                if results[(v, name)] is None:
+                    log.warning("(Servers) Skipping this run, no state change")
+                    return
+        now = {name: [v for v in probe if results[(v, name)]] for name in names}
+        if old is not None or all(set(now[n]) <= releases[n] for n in names):
+            break
+        for n in names:
+            releases[n] |= set(now[n])
     checked = now_iso()
-    history = cu.get("history", [])  # every change: time, platform, version, event (for later charts)
+    history = []  # this run's changes: time, platform, version, event
     if old is not None:
         # a flip is only reported if a second request a few seconds later agrees
         flips = [(v, name) for (v, name), ok in results.items() if ok != (v in old.get(name, []))]
@@ -1190,24 +1201,27 @@ def check_client_upgrade(state: dict) -> None:
         for v, name in flips:
             if client_upgrade(v, os_id[name]) != results[(v, name)]:
                 log.warning("(Servers) %s on %s flapped, not reporting this run", v, name)
-                now[name] = sorted(set(now[name]) ^ {v}, key=_version_key)  # keep the old state for it
+                now[name] = sorted(set(now[name]) ^ {v}, key=key)  # keep the old state for it
         events = {}  # (kind, version) -> platforms
         for n in names:
-            top = max(releases[n] | set(old.get(n, [])), key=_version_key, default="0")
+            # newest version this platform really had: pulled ones don't count
+            top = max((releases[n] - pulled[n]) | set(old.get(n, [])), key=key, default="0")
             for v in now[n]:
                 if v not in old.get(n, []):
-                    if _version_key(v) >= _version_key(top):
-                        kind = "new"
+                    if key(v) >= key(top) or v in pulled[n]:
+                        kind = "new"  # also a pulled version released again
                     else:  # older than this platform's newest version
                         kind = "back" if v in releases[n] else "older"
+                    pulled[n].discard(v)
                     events.setdefault((kind, v), []).append(n)
             for v in old.get(n, []):
                 if v not in now[n]:
                     # newer than everything still accepted: the new version was pulled again, nobody is forced
-                    pulled = now[n] and _version_key(v) > max(map(_version_key, now[n]))
-                    if pulled:
-                        releases[n].discard(v)  # not a known release: guessed again, "new" if it comes back
-                    events.setdefault(("pulled" if pulled else "dropped", v), []).append(n)
+                    if now[n] and key(v) > max(map(key, now[n])):
+                        pulled[n].add(v)  # still checked (known release); "new" if it comes back
+                        events.setdefault(("pulled", v), []).append(n)
+                    else:
+                        events.setdefault(("dropped", v), []).append(n)
 
         def where(oses):
             return "Android and iOS" if len(oses) == len(names) else f"{oses[0]} only"
@@ -1219,7 +1233,7 @@ def check_client_upgrade(state: dict) -> None:
                 "pulled": "⚠️ <b>v{v}</b> is no longer accepted ({w}), while older versions still are: the new version was pulled"}
         order = {"back": 0, "pulled": 1, "dropped": 2, "new": 3, "older": 4}
         lines = []
-        for (kind, v), oses in sorted(events.items(), key=lambda e: (order[e[0][0]], _version_key(e[0][1]))):
+        for (kind, v), oses in sorted(events.items(), key=lambda e: (order[e[0][0]], key(e[0][1]))):
             log.info("%s [Servers]: %s on %s", kind.upper(), v, ", ".join(oses))
             lines.append(text[kind].format(v=v, w=where(oses)))
             history += [{"time": checked, "platform": n, "version": v, "event": HISTORY_EVENTS[kind]} for n in oses]
@@ -1238,10 +1252,13 @@ def check_client_upgrade(state: dict) -> None:
     else:
         log.info("(Servers) Baseline saved: %s", "; ".join(f"{n} {', '.join(vs)}" for n, vs in now.items()))
         history += [{"time": checked, "platform": n, "version": v, "event": "baseline"} for n in names for v in now[n]]
+    if history:
+        with HISTORY_FILE.open("a", encoding="utf-8") as f:
+            f.writelines(json.dumps(e) + "\n" for e in history)
     for n in names:
         releases[n] |= set(now[n])
-    cu.update({"accepted": now, "releases": {n: sorted(releases[n], key=_version_key) for n in names},
-               "probed": probe, "checked": checked, "history": history})
+    cu.update({"accepted": now, "releases": {n: sorted(releases[n], key=key) for n in names},
+               "pulled": {n: sorted(pulled[n], key=key) for n in names}, "probed": probe, "checked": checked})
 
 
 # ---------------------------------------------------------------------------
