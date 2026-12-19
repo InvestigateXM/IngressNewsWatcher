@@ -1112,10 +1112,10 @@ def client_upgrade(version: str, os_: int) -> bool | None:
 
 
 def _next_versions(v: str) -> list[str]:
-    """Likely next release numbers. Releases end in .1 (3.17.1, 3.18.1, 3.19.1), so x.y.0 isn't tried,
-    and major releases are too rare to guess."""
+    """Likely next release numbers. Releases end in .1 (3.17.1, 3.18.1, 3.19.1), so x.y.0 isn't tried;
+    a platform may skip .1 (x.y.2 first); major releases are too rare to guess."""
     a, b, c = (list(_version_key(v)) + [0, 0, 0])[:3]
-    return [f"{a}.{b}.{c + 1}", f"{a}.{b + 1}.1"]
+    return [f"{a}.{b}.{c + 1}", f"{a}.{b + 1}.1", f"{a}.{b + 1}.2"]  # .2: a platform may skip .1
 
 
 def _prev_versions(v: str) -> list[str]:
@@ -1138,25 +1138,33 @@ def server_status_line(version: str) -> str:
 
 
 def check_client_upgrade(state: dict) -> None:
-    """Which app versions the Ingress servers accept, per OS. Notifies when a new version becomes accepted
-    (a release is rolling out), when one is dropped (players on it must upgrade) and when an older one
-    is accepted again (a forced upgrade was rolled back).
-    Checked: the accepted versions, the App Store version, guesses for the next release, and the known
-    release just before the oldest accepted one (so a rollback is noticed). Known releases are every
-    version the App Store listed or the servers accepted.
-    Runs every minute (about 10 tiny requests)."""
+    """Which app versions the Ingress servers accept, per platform. Notifies when a new version becomes
+    accepted (a release is rolling out), when one is dropped (players on it must upgrade) and when an
+    older one is accepted again (a forced upgrade was rolled back). Platforms are tracked separately:
+    releases can differ (Android-only bugfixes, a version skipped on one platform).
+    Checked, per platform: the accepted versions, guesses for the next release from that platform's
+    newest version, and its known release just before its oldest accepted one (so a rollback is noticed).
+    Known releases per platform are every version the servers accepted there (iOS: also the App Store
+    version). All checked versions are asked on both platforms. Runs every minute (about 10-16 tiny requests)."""
     cu = state.setdefault("client_upgrade", {})
     app = state.get("app_store", {}).get("ingress_ios", {}).get("version", "")
     old = cu.get("accepted")
-    accepted = {v for vs in (old or {}).values() for v in vs}
-    releases = set(cu.get("releases", [])) | accepted | ({app} if app else set())
-    if not releases:
+    names = list(UPGRADE_OS.values())
+    releases = {n: set(cu.get("releases", {}).get(n, [])) | set((old or {}).get(n, [])) for n in names}
+    if app:
+        releases["iOS"].add(app)
+    seed = {v for rs in releases.values() for v in rs}
+    if not seed:
         return
-    newest = max(releases, key=_version_key)
-    oldest = min(accepted | ({app} if app else set()) or releases, key=_version_key)
-    earlier = [r for r in releases if _version_key(r) < _version_key(oldest)]
-    prev = [max(earlier, key=_version_key)] if earlier else _prev_versions(oldest)
-    probe = sorted(accepted | ({app} if app else set()) | set(_next_versions(newest)) | set(prev), key=_version_key)
+    probe = set(seed if old is None else ())
+    for n in names:
+        accepted = set((old or {}).get(n, [])) or releases[n] or seed  # a platform with nothing known yet borrows
+        probe |= accepted | ({app} if app else set())
+        probe |= set(_next_versions(max(accepted | releases[n], key=_version_key)))
+        oldest = min(accepted, key=_version_key)
+        earlier = [r for r in releases[n] if _version_key(r) < _version_key(oldest)]
+        probe |= {max(earlier, key=_version_key)} if earlier else set(_prev_versions(oldest))
+    probe = sorted(probe, key=_version_key)
     log.info("(Servers) Checking which app versions are accepted: %s", ", ".join(probe))
     results = {}
     for os_, name in UPGRADE_OS.items():
@@ -1165,7 +1173,7 @@ def check_client_upgrade(state: dict) -> None:
             if results[(v, name)] is None:
                 log.warning("(Servers) Skipping this run, no state change")
                 return
-    now = {name: [v for v in probe if results[(v, name)]] for name in UPGRADE_OS.values()}
+    now = {name: [v for v in probe if results[(v, name)]] for name in names}
     if old is not None:
         # a flip is only reported if a second request a few seconds later agrees
         flips = [(v, name) for (v, name), ok in results.items() if ok != (v in old.get(name, []))]
@@ -1176,32 +1184,48 @@ def check_client_upgrade(state: dict) -> None:
             if client_upgrade(v, os_id[name]) != results[(v, name)]:
                 log.warning("(Servers) %s on %s flapped, not reporting this run", v, name)
                 now[name] = sorted(set(now[name]) ^ {v}, key=_version_key)  # keep the old state for it
-        added = {v: [n for n in now if v in now[n] and v not in old.get(n, [])] for v in probe}
-        dropped = {v: [n for n in old if v in old[n] and v not in now.get(n, [])] for v in accepted}
-        still = sorted({v for vs in now.values() for v in vs}, key=_version_key)
-        lines, rolled_back = [], False
-        for v, oses in sorted(added.items(), key=lambda kv: _version_key(kv[0])):
-            if not oses:
-                continue
-            if _version_key(v) < _version_key(newest):  # an older release is back
-                rolled_back = True
-                log.info("REALLOWED [Servers]: %s accepted again on %s", v, ", ".join(oses))
-                lines.append(f"↩️ <b>v{v}</b> is accepted again ({' and '.join(oses)}): a forced upgrade was rolled back")
-            else:
-                log.info("NEW [Servers]: %s accepted on %s", v, ", ".join(oses))
-                lines.append(f"🟢 <b>v{v}</b> is now accepted ({' and '.join(oses)})")
-        for v, oses in sorted(dropped.items(), key=lambda kv: _version_key(kv[0])):
-            if oses:
-                log.info("DROPPED [Servers]: %s no longer accepted on %s", v, ", ".join(oses))
-                lines.append(f"⛔ <b>v{v}</b> is no longer accepted ({' and '.join(oses)}): players on it must upgrade")
+        events = {}  # (kind, version) -> platforms
+        for n in names:
+            top = max(releases[n] | set(old.get(n, [])), key=_version_key, default="0")
+            for v in now[n]:
+                if v not in old.get(n, []):
+                    if _version_key(v) >= _version_key(top):
+                        kind = "new"
+                    else:  # older than this platform's newest version
+                        kind = "back" if v in releases[n] else "older"
+                    events.setdefault((kind, v), []).append(n)
+            for v in old.get(n, []):
+                if v not in now[n]:
+                    events.setdefault(("dropped", v), []).append(n)
+
+        def where(oses):
+            return "Android and iOS" if len(oses) == len(names) else f"{oses[0]} only"
+
+        text = {"new": "🟢 <b>v{v}</b> is now accepted ({w})",
+                "older": "🟢 <b>v{v}</b> is now accepted ({w}), although a newer version already is",
+                "back": "↩️ <b>v{v}</b> is accepted again ({w}): a forced upgrade was rolled back",
+                "dropped": "⛔ <b>v{v}</b> is no longer accepted ({w}): players on it must upgrade"}
+        order = {"back": 0, "dropped": 1, "new": 2, "older": 3}
+        lines = []
+        for (kind, v), oses in sorted(events.items(), key=lambda e: (order[e[0][0]], _version_key(e[0][1]))):
+            log.info("%s [Servers]: %s on %s", kind.upper(), v, ", ".join(oses))
+            lines.append(text[kind].format(v=v, w=where(oses)))
         if lines:
-            title = "Forced upgrade rolled back" if rolled_back else "App versions changed"
-            send_message(f"📲 <b>[Ingress Servers] {title}</b>\n" + "\n".join(lines)
-                         + f"\n\nAccepted now: {', '.join('v' + v for v in still) or 'none of the checked versions'}")
+            touched = sorted({n for oses in events.values() for n in oses}, key=names.index)
+            platform = "" if len(touched) == len(names) else f" ({touched[0]} only)"
+            title = "Forced upgrade rolled back" if any(k == "back" for k, _ in events) else "App versions changed"
+            fmt = lambda vs: ", ".join("v" + v for v in vs) or "none of the checked versions"
+            if all(now[n] == now[names[0]] for n in names):
+                summary = f"Accepted now: {fmt(now[names[0]])} (Android and iOS)"
+            else:
+                summary = "Accepted now:\n" + "\n".join(f"• {n}: {fmt(now[n])}" for n in names)
+            send_message(f"📲 <b>[Ingress Servers] {title}{platform}</b>\n" + "\n".join(lines) + f"\n\n{summary}")
     else:
         log.info("(Servers) Baseline saved: %s", "; ".join(f"{n} {', '.join(vs)}" for n, vs in now.items()))
-    releases |= {v for vs in now.values() for v in vs}
-    cu.update({"accepted": now, "releases": sorted(releases, key=_version_key), "probed": probe, "checked": now_iso()})
+    for n in names:
+        releases[n] |= set(now[n])
+    cu.update({"accepted": now, "releases": {n: sorted(releases[n], key=_version_key) for n in names},
+               "probed": probe, "checked": now_iso()})
 
 
 # ---------------------------------------------------------------------------

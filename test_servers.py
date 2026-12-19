@@ -4,7 +4,7 @@ import checker
 checker.time.sleep = lambda s: None
 sent = []
 checker.send_message = sent.append
-accepted = {"3.18.1", "3.19.1"}          # what the fake server accepts
+accepted = {"3.18.1", "3.19.1"}          # what the fake server accepts (or {1: Android set, 2: iOS set})
 answers = []                             # optional overrides, consumed one per request
 flaky = {}                               # version -> list of accepted answers, consumed one per request
 calls = []
@@ -26,7 +26,7 @@ def fake_post(url, data, **k):
         if isinstance(a, Exception):
             raise a
         return a
-    return Resp(version in accepted)
+    return Resp(version in (accepted[data[-1]] if isinstance(accepted, dict) else accepted))
 
 
 checker.SESSION.post = fake_post
@@ -36,23 +36,24 @@ state = {"app_store": {"ingress_ios": {"version": "3.19.1"}}}
 checker.check_client_upgrade(state)
 assert state["client_upgrade"]["accepted"] == {"Android": ["3.18.1", "3.19.1"], "iOS": ["3.18.1", "3.19.1"]} and not sent
 
-# Every run checks again: accepted versions plus .1 guesses for the next release, no major-release guess
+# Every run checks again: accepted versions, the release before them, guesses for the next release
+# (patch+1, next minor .1 and .2), no major-release guess
 calls.clear()
 checker.check_client_upgrade(state)
-assert state["client_upgrade"]["probed"] == ["3.17.1", "3.18.1", "3.19.1", "3.19.2", "3.20.1"], state["client_upgrade"]["probed"]
-assert len(calls) == 10 and not sent
+assert state["client_upgrade"]["probed"] == ["3.17.1", "3.18.1", "3.19.1", "3.19.2", "3.20.1", "3.20.2"], state["client_upgrade"]["probed"]
+assert len(calls) == 12 and not sent
 
 # 3.18.1 dropped (forced upgrade) and 3.20.1 accepted early: one message, flips confirmed
 accepted = {"3.19.1", "3.20.1"}
 checker.check_client_upgrade(state)
 assert len(sent) == 1, sent
 assert "v3.20.1</b> is now accepted (Android and iOS)" in sent[0] and "v3.18.1</b> is no longer accepted" in sent[0], sent
-assert "Accepted now: v3.19.1, v3.20.1" in sent[0]
+assert "Accepted now: v3.19.1, v3.20.1 (Android and iOS)" in sent[0] and "only)</b>" not in sent[0]
 
 # Only .1 guesses for the next release; the known release before the oldest accepted one is checked
-assert state["client_upgrade"]["releases"] == ["3.18.1", "3.19.1", "3.20.1"]
-checker.check_client_upgrade(state)  # next hourly run, nothing changed
-assert len(sent) == 1 and state["client_upgrade"]["probed"] == ["3.18.1", "3.19.1", "3.20.1", "3.20.2", "3.21.1"], state["client_upgrade"]["probed"]
+assert state["client_upgrade"]["releases"] == {"Android": ["3.18.1", "3.19.1", "3.20.1"], "iOS": ["3.18.1", "3.19.1", "3.20.1"]}
+checker.check_client_upgrade(state)  # next run, nothing changed
+assert len(sent) == 1 and state["client_upgrade"]["probed"] == ["3.18.1", "3.19.1", "3.20.1", "3.20.2", "3.21.1", "3.21.2"], state["client_upgrade"]["probed"]
 
 # Rollback: 3.18.1 accepted again -> its own message, and the next run looks one release further back
 sent.clear()
@@ -79,6 +80,39 @@ answers[:] = [checker.requests.ConnectionError("down")]
 accepted = set()
 checker.check_client_upgrade(state)
 assert not sent and state["client_upgrade"]["accepted"] == before
+
+# Per platform: an Android-only bugfix, then Android drops the version iOS still uses
+sent.clear()
+answers.clear()
+state = {"app_store": {"ingress_ios": {"version": "3.19.1"}}}
+accepted = {"3.18.1", "3.19.1"}
+checker.check_client_upgrade(state)
+accepted = {1: {"3.18.1", "3.19.1", "3.19.2"}, 2: {"3.18.1", "3.19.1"}}
+checker.check_client_upgrade(state)
+assert len(sent) == 1 and "App versions changed (Android only)</b>" in sent[0] and "v3.19.2</b> is now accepted (Android only)" in sent[0], sent
+assert "• Android: v3.18.1, v3.19.1, v3.19.2\n• iOS: v3.18.1, v3.19.1" in sent[0], sent
+accepted = {1: {"3.18.1", "3.19.2"}, 2: {"3.18.1", "3.19.1"}}
+checker.check_client_upgrade(state)
+assert "v3.19.1</b> is no longer accepted (Android only)" in sent[-1] and "rolled back" not in sent[-1], sent
+
+# iOS catching up on a version Android already had is a rollout, not a rollback
+accepted = {1: {"3.18.1", "3.19.2"}, 2: {"3.18.1", "3.19.1", "3.19.2"}}
+checker.check_client_upgrade(state)
+assert "v3.19.2</b> is now accepted (iOS only)" in sent[-1] and "rolled back" not in sent[-1], sent
+
+# A platform that skips .1: Android goes from 3.19.2 straight to 3.20.2 and is still noticed
+sent.clear()
+accepted = {1: {"3.19.2", "3.20.2"}, 2: {"3.18.1", "3.19.1", "3.19.2"}}
+checker.check_client_upgrade(state)
+assert "v3.20.2</b> is now accepted (Android only)" in sent[-1], sent
+
+# A rollback on one platform only
+sent.clear()
+accepted = {1: {"3.19.2", "3.20.2"}, 2: {"3.19.1", "3.19.2"}}
+checker.check_client_upgrade(state)
+accepted = {1: {"3.19.2", "3.20.2"}, 2: {"3.18.1", "3.19.1", "3.19.2"}}
+checker.check_client_upgrade(state)
+assert "Forced upgrade rolled back (iOS only)</b>" in sent[-1] and "v3.18.1</b> is accepted again (iOS only)" in sent[-1], sent
 
 # App Store message line
 accepted = {"3.22.1"}
