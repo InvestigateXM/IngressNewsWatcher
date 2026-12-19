@@ -995,7 +995,7 @@ def check_support_articles(state: dict, baseline_mode: bool = False) -> None:
 # ---------------------------------------------------------------------------
 
 def notify_app_update(version: str, release_date: str, notes: str, store_url: str,
-                      old_notes: str = "", notes_revised: bool = False) -> None:
+                      old_notes: str = "", notes_revised: bool = False, server_line: str = "") -> None:
     formatted_date = release_date[:10]  # YYYY-MM-DD from ISO timestamp
     store_link = f'<a href="{store_url}">View on App Store</a>'
 
@@ -1004,7 +1004,7 @@ def notify_app_update(version: str, release_date: str, notes: str, store_url: st
         body = (notes or "No release notes provided.")
         body += f"\n\n\n<b>Previous notes:</b>\n{old_notes}" if old_notes else ""
     else:
-        header = f'📱 <b>[Ingress iOS]</b> New update available: <b>v{version}</b> ({formatted_date}) — {store_link}\n\n'
+        header = f'📱 <b>[Ingress iOS]</b> New update available: <b>v{version}</b> ({formatted_date}) — {store_link}{server_line}\n\n'
         body = (notes or "No release notes provided.")
 
     full_text = header + body
@@ -1072,7 +1072,7 @@ def check_app_store(state: dict, baseline_mode: bool = False) -> None:
             "release_date": release_date,
             "last_changed": now,
         })
-        notify_app_update(version, release_date, notes, store_url)
+        notify_app_update(version, release_date, notes, store_url, server_line=server_status_line(version))
     elif stored["release_notes_hash"] != notes_hash:
         log.info("(App Store) Release notes revised for v%s", version)
         state["app_store"]["ingress_ios"].update({
@@ -1084,6 +1084,111 @@ def check_app_store(state: dict, baseline_mode: bool = False) -> None:
                           old_notes=stored.get("release_notes", ""), notes_revised=True)
     else:
         log.info("(App Store) No change: Ingress iOS v%s", version)
+
+
+# ---------------------------------------------------------------------------
+# Ingress servers: which app versions they accept (see docs/client-upgrade-spec.md)
+# ---------------------------------------------------------------------------
+
+CLIENT_UPGRADE_URL = "https://prod-ingress.ingress.com/plfe//client_upgrade"
+UPGRADE_OS = {1: "Android", 2: "iOS"}
+
+
+def client_upgrade(version: str, os_: int) -> bool | None:
+    """Ask the servers about an app version: True = accepted, False = upgrade forced, None = error or an
+    answer we don't know (logged). Request body is ClientUpgradeRequestProto {version=1, operating_system=2}."""
+    v = version.encode()[:127]  # one-byte protobuf length
+    try:
+        r = SESSION.post(CLIENT_UPGRADE_URL, data=bytes([0x0A, len(v)]) + v + bytes([0x10, os_]), timeout=20,
+                         headers={"Accept": "application/octet-stream", "Content-Type": "application/octet-stream"})
+    except requests.RequestException as exc:
+        log.warning("(Servers) Version check failed for %s on %s: %s", version, UPGRADE_OS[os_], exc)
+        return None
+    if r.status_code == 200 and r.content in (b"", b"\x08\x01"):
+        return r.content == b""  # empty = needs_upgrade false; 08 01 = needs_upgrade true
+    log.warning("(Servers) Unexpected answer for %s on %s: HTTP %d, body %s",
+                version, UPGRADE_OS[os_], r.status_code, r.content[:64].hex() or "(empty)")
+    return None
+
+
+def _prev_versions(v: str) -> list[str]:
+    """Likely previous release numbers, so the version still accepted alongside a new one is found."""
+    a, b, c = (list(_version_key(v)) + [0, 0, 0])[:3]
+    out = [f"{a}.{b}.{c - 1}"] if c else []
+    return out + ([f"{a}.{b - 1}.0", f"{a}.{b - 1}.1"] if b else [])
+
+
+def _next_versions(v: str) -> list[str]:
+    """Likely next release numbers. Releases have ended in .1 (3.18.1, 3.19.1) with x.y.0 rejected, so try both."""
+    a, b, c = (list(_version_key(v)) + [0, 0, 0])[:3]
+    return [f"{a}.{b}.{c + 1}", f"{a}.{b + 1}.0", f"{a}.{b + 1}.1", f"{a + 1}.0.0", f"{a + 1}.0.1"]
+
+
+def server_status_line(version: str) -> str:
+    """One line for the App Store message: does the server already accept this version?"""
+    res = {name: client_upgrade(version, os_) for os_, name in UPGRADE_OS.items()}
+    if None in res.values():
+        return ""
+    yes = [n for n, ok in res.items() if ok]
+    if len(yes) == len(res):
+        return "\n🟢 Ingress servers already accept this version (Android and iOS)."
+    if not yes:
+        return "\n⏳ Ingress servers don't accept this version yet."
+    return f"\n🟡 Ingress servers accept this version on {', '.join(yes)} only."
+
+
+def check_client_upgrade(state: dict, full_scan: bool) -> None:
+    """Which app versions the Ingress servers accept, per OS. Notifies when a version becomes accepted
+    (a release is rolling out) and when one is dropped (players on it are forced to upgrade).
+    Runs with the hourly full scan, and right away when the App Store shows a version not checked yet."""
+    cu = state.setdefault("client_upgrade", {})
+    app = state.get("app_store", {}).get("ingress_ios", {}).get("version", "")
+    if not (full_scan or "accepted" not in cu or (app and app not in cu.get("probed", []))):
+        return
+    known = {v for vs in cu.get("accepted", {}).values() for v in vs} | ({app} if app else set())
+    if not known:
+        return
+    newest = max(known, key=_version_key)
+    oldest = min(known, key=_version_key)
+    probe = sorted(known | set(_next_versions(newest)) | set(_prev_versions(oldest)), key=_version_key)
+    log.info("(Servers) Checking which app versions are accepted: %s", ", ".join(probe))
+    results = {}
+    for os_, name in UPGRADE_OS.items():
+        for v in probe:
+            results[(v, name)] = client_upgrade(v, os_)
+            if results[(v, name)] is None:
+                log.warning("(Servers) Skipping this run, no state change")
+                return
+    old = cu.get("accepted")
+    now = {name: [v for v in probe if results[(v, name)]] for name in UPGRADE_OS.values()}
+    if old is not None:
+        # a flip is only reported if a second request a few seconds later agrees
+        flips = [(v, name) for (v, name), ok in results.items() if ok != (v in old.get(name, []))]
+        if flips:
+            time.sleep(CONFIRM_DELAY)
+        os_id = {name: os_ for os_, name in UPGRADE_OS.items()}
+        for v, name in flips:
+            if client_upgrade(v, os_id[name]) != results[(v, name)]:
+                log.warning("(Servers) %s on %s flapped, not reporting this run", v, name)
+                now[name] = sorted(set(now[name]) ^ {v}, key=_version_key)  # keep the old state for it
+        added = {v: [n for n in now if v in now[n] and v not in old.get(n, [])] for v in probe}
+        dropped = {v: [n for n in old if v in old[n] and v not in now.get(n, [])] for v in {x for vs in old.values() for x in vs}}
+        still = sorted({v for vs in now.values() for v in vs}, key=_version_key)
+        lines = []
+        for v, oses in sorted(added.items(), key=lambda kv: _version_key(kv[0])):
+            if oses:
+                log.info("NEW [Servers]: %s accepted on %s", v, ", ".join(oses))
+                lines.append(f"🟢 <b>v{v}</b> is now accepted ({' and '.join(oses)})")
+        for v, oses in sorted(dropped.items(), key=lambda kv: _version_key(kv[0])):
+            if oses:
+                log.info("DROPPED [Servers]: %s no longer accepted on %s", v, ", ".join(oses))
+                lines.append(f"⛔ <b>v{v}</b> is no longer accepted ({' and '.join(oses)}): players on it must upgrade")
+        if lines:
+            send_message("📲 <b>[Ingress Servers] App versions changed</b>\n" + "\n".join(lines)
+                         + f"\n\nAccepted now: {', '.join('v' + v for v in still) or 'none of the checked versions'}")
+    else:
+        log.info("(Servers) Baseline saved: %s", "; ".join(f"{n} {', '.join(vs)}" for n, vs in now.items()))
+    cu.update({"accepted": now, "probed": probe, "checked": now_iso()})
 
 
 # ---------------------------------------------------------------------------
@@ -1579,6 +1684,7 @@ def run() -> None:
     # Support center, App Store, Betaspike and events are checked every run (single lightweight requests each)
     check_support_articles(state, baseline_mode)
     check_app_store(state, baseline_mode)
+    check_client_upgrade(state, full_scan)
     check_betaspike(state)
     check_events(state)
     check_shop(state)

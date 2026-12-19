@@ -69,6 +69,7 @@ Source is either `Ingress News` or `Support Center`.
 | New merch product | 🛍️ `[Ingress Merch] New product:` with price and stock |
 | Changed merch product | ✏️ / 📦 `[Ingress Merch] Product updated:` with `old → new` per changed field (📦 = stock only) |
 | Merch product removed | 🗑️ `[Ingress Merch] Product removed:` |
+| App versions accepted by the Ingress servers changed | 📲 `[Ingress Servers] App versions changed`: 🟢 a version newly accepted (a release is rolling out), ⛔ a version no longer accepted (forced upgrade), per Android / iOS. Checked hourly and whenever the App Store shows a new version; see [docs/client-upgrade-spec.md](docs/client-upgrade-spec.md) |
 | New Betaspike admin build | 🚀 `[Betaspike] New version deployed` with `old → new` commit hash and build time (from [`/version`](https://betaspike.admin.ingress.com/version)) |
 | Shop closed / reopened | 🔒 `[Ingress Merch] Shop closed` / 🔓 `[Ingress Merch] Shop reopened:` (while closed, the shop is only rechecked every 30 min) |
 

@@ -1,0 +1,68 @@
+"""Offline check for the server app-version check: python test_servers.py"""
+import checker
+
+checker.time.sleep = lambda s: None
+sent = []
+checker.send_message = sent.append
+accepted = {"3.18.1", "3.19.1"}          # what the fake server accepts
+answers = []                             # optional overrides, consumed one per request
+flaky = {}                               # version -> list of accepted answers, consumed one per request
+calls = []
+
+
+class Resp:
+    def __init__(self, ok):
+        self.status_code, self.content = 200, b"" if ok else b"\x08\x01"
+
+
+def fake_post(url, data, **k):
+    version = data[2:2 + data[1]].decode()
+    calls.append((version, data[-1]))
+    assert url.endswith("/plfe//client_upgrade") and data[0] == 0x0A and data[-2] == 0x10
+    if flaky.get(version):
+        return Resp(flaky[version].pop(0))
+    if answers:
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a
+    return Resp(version in accepted)
+
+
+checker.SESSION.post = fake_post
+state = {"app_store": {"ingress_ios": {"version": "3.19.1"}}}
+
+# Baseline: silent; finds the older version that is still accepted
+checker.check_client_upgrade(state, full_scan=False)
+assert state["client_upgrade"]["accepted"] == {"Android": ["3.18.1", "3.19.1"], "iOS": ["3.18.1", "3.19.1"]} and not sent
+
+# Quick runs don't probe again; hourly runs do
+calls.clear()
+checker.check_client_upgrade(state, full_scan=False)
+assert not calls
+
+# 3.18.1 dropped (forced upgrade) and 3.20.1 accepted early: one message, flips confirmed
+accepted = {"3.19.1", "3.20.1"}
+checker.check_client_upgrade(state, full_scan=True)
+assert len(sent) == 1, sent
+assert "v3.20.1</b> is now accepted (Android and iOS)" in sent[0] and "v3.18.1</b> is no longer accepted" in sent[0], sent
+assert "Accepted now: v3.19.1, v3.20.1" in sent[0]
+
+# A flip that the confirmation request doesn't repeat is not reported
+sent.clear()
+flaky["3.21.1"] = [True, True, False, False]  # accepted on both OSes, then not on the confirmation requests
+checker.check_client_upgrade(state, full_scan=True)
+assert not sent and "3.21.1" not in state["client_upgrade"]["accepted"]["iOS"], (sent, state["client_upgrade"])
+
+# A failed request: nothing changes this run
+sent.clear()
+before = dict(state["client_upgrade"]["accepted"])
+answers[:] = [checker.requests.ConnectionError("down")]
+accepted = set()
+checker.check_client_upgrade(state, full_scan=True)
+assert not sent and state["client_upgrade"]["accepted"] == before
+
+# App Store message line
+accepted = {"3.22.1"}
+assert "already accept" in checker.server_status_line("3.22.1") and "don't accept" in checker.server_status_line("3.23.1")
+print("ok")
