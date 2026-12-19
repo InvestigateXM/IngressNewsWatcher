@@ -48,6 +48,23 @@ assert len(sent) == 1, sent
 assert "v3.20.1</b> is now accepted (Android and iOS)" in sent[0] and "v3.18.1</b> is no longer accepted" in sent[0], sent
 assert "Accepted now: v3.19.1, v3.20.1" in sent[0]
 
+# Only .1 guesses for the next release; the known release before the oldest accepted one is checked
+assert state["client_upgrade"]["releases"] == ["3.18.1", "3.19.1", "3.20.1"]
+checker.check_client_upgrade(state, full_scan=True)  # next hourly run, nothing changed
+assert len(sent) == 1 and state["client_upgrade"]["probed"] == ["3.18.1", "3.19.1", "3.20.1", "3.20.2", "3.21.1", "4.0.1"], state["client_upgrade"]["probed"]
+
+# Rollback: 3.18.1 accepted again -> its own message, and the next run looks one release further back
+sent.clear()
+accepted = {"3.18.1", "3.19.1", "3.20.1"}
+checker.check_client_upgrade(state, full_scan=True)
+assert len(sent) == 1 and "Forced upgrade rolled back" in sent[0] and "v3.18.1</b> is accepted again" in sent[0], sent
+checker.check_client_upgrade(state, full_scan=True)
+assert "3.17.1" in state["client_upgrade"]["probed"] and len(sent) == 1
+accepted = {"3.19.1", "3.20.1"}
+checker.check_client_upgrade(state, full_scan=True)
+assert "no longer accepted" in sent[-1] and "rolled back" not in sent[-1]
+sent.clear()
+
 # A flip that the confirmation request doesn't repeat is not reported
 sent.clear()
 flaky["3.21.1"] = [True, True, False, False]  # accepted on both OSes, then not on the confirmation requests
