@@ -1137,6 +1137,11 @@ def server_status_line(version: str) -> str:
     return f"\n🟡 Ingress servers accept this version on {', '.join(yes)} only."
 
 
+# event names in state["client_upgrade"]["history"]; "baseline" marks the versions found on the first run
+HISTORY_EVENTS = {"new": "accepted", "older": "accepted_older", "back": "rollback",
+                  "dropped": "forced", "pulled": "pulled"}
+
+
 def check_client_upgrade(state: dict) -> None:
     """Which app versions the Ingress servers accept, per platform. Notifies when a new version becomes
     accepted (a release is rolling out), when one is dropped (players on it must upgrade) and when an
@@ -1174,6 +1179,8 @@ def check_client_upgrade(state: dict) -> None:
                 log.warning("(Servers) Skipping this run, no state change")
                 return
     now = {name: [v for v in probe if results[(v, name)]] for name in names}
+    checked = now_iso()
+    history = cu.get("history", [])  # every change: time, platform, version, event (for later charts)
     if old is not None:
         # a flip is only reported if a second request a few seconds later agrees
         flips = [(v, name) for (v, name), ok in results.items() if ok != (v in old.get(name, []))]
@@ -1196,7 +1203,11 @@ def check_client_upgrade(state: dict) -> None:
                     events.setdefault((kind, v), []).append(n)
             for v in old.get(n, []):
                 if v not in now[n]:
-                    events.setdefault(("dropped", v), []).append(n)
+                    # newer than everything still accepted: the new version was pulled again, nobody is forced
+                    pulled = now[n] and _version_key(v) > max(map(_version_key, now[n]))
+                    if pulled:
+                        releases[n].discard(v)  # not a known release: guessed again, "new" if it comes back
+                    events.setdefault(("pulled" if pulled else "dropped", v), []).append(n)
 
         def where(oses):
             return "Android and iOS" if len(oses) == len(names) else f"{oses[0]} only"
@@ -1204,16 +1215,20 @@ def check_client_upgrade(state: dict) -> None:
         text = {"new": "🟢 <b>v{v}</b> is now accepted ({w})",
                 "older": "🟢 <b>v{v}</b> is now accepted ({w}), although a newer version already is",
                 "back": "↩️ <b>v{v}</b> is accepted again ({w}): a forced upgrade was rolled back",
-                "dropped": "⛔ <b>v{v}</b> is no longer accepted ({w}): players on it must upgrade"}
-        order = {"back": 0, "dropped": 1, "new": 2, "older": 3}
+                "dropped": "⛔ <b>v{v}</b> is no longer accepted ({w}): players on it must upgrade",
+                "pulled": "⚠️ <b>v{v}</b> is no longer accepted ({w}), while older versions still are: the new version was pulled"}
+        order = {"back": 0, "pulled": 1, "dropped": 2, "new": 3, "older": 4}
         lines = []
         for (kind, v), oses in sorted(events.items(), key=lambda e: (order[e[0][0]], _version_key(e[0][1]))):
             log.info("%s [Servers]: %s on %s", kind.upper(), v, ", ".join(oses))
             lines.append(text[kind].format(v=v, w=where(oses)))
+            history += [{"time": checked, "platform": n, "version": v, "event": HISTORY_EVENTS[kind]} for n in oses]
         if lines:
             touched = sorted({n for oses in events.values() for n in oses}, key=names.index)
             platform = "" if len(touched) == len(names) else f" ({touched[0]} only)"
-            title = "Forced upgrade rolled back" if any(k == "back" for k, _ in events) else "App versions changed"
+            kinds = {k for k, _ in events}
+            title = ("Forced upgrade rolled back" if "back" in kinds else
+                     "New version pulled" if "pulled" in kinds else "App versions changed")
             fmt = lambda vs: ", ".join("v" + v for v in vs) or "none of the checked versions"
             if all(now[n] == now[names[0]] for n in names):
                 summary = f"Accepted now: {fmt(now[names[0]])} (Android and iOS)"
@@ -1222,10 +1237,11 @@ def check_client_upgrade(state: dict) -> None:
             send_message(f"📲 <b>[Ingress Servers] {title}{platform}</b>\n" + "\n".join(lines) + f"\n\n{summary}")
     else:
         log.info("(Servers) Baseline saved: %s", "; ".join(f"{n} {', '.join(vs)}" for n, vs in now.items()))
+        history += [{"time": checked, "platform": n, "version": v, "event": "baseline"} for n in names for v in now[n]]
     for n in names:
         releases[n] |= set(now[n])
     cu.update({"accepted": now, "releases": {n: sorted(releases[n], key=_version_key) for n in names},
-               "probed": probe, "checked": now_iso()})
+               "probed": probe, "checked": checked, "history": history})
 
 
 # ---------------------------------------------------------------------------

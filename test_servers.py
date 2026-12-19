@@ -114,6 +114,39 @@ accepted = {1: {"3.19.2", "3.20.2"}, 2: {"3.18.1", "3.19.1", "3.19.2"}}
 checker.check_client_upgrade(state)
 assert "Forced upgrade rolled back (iOS only)</b>" in sent[-1] and "v3.18.1</b> is accepted again (iOS only)" in sent[-1], sent
 
+# A new version accepted early, then pulled again before any older version was forced out
+sent.clear()
+state = {"app_store": {"ingress_ios": {"version": "3.19.1"}}}
+accepted = {"3.18.1", "3.19.1"}
+checker.check_client_upgrade(state)
+accepted = {"3.18.1", "3.19.1", "3.20.1"}
+checker.check_client_upgrade(state)
+accepted = {"3.18.1", "3.19.1"}
+checker.check_client_upgrade(state)
+assert "New version pulled</b>" in sent[-1] and "v3.20.1</b> is no longer accepted (Android and iOS), while older" in sent[-1], sent
+assert "must upgrade" not in sent[-1] and "3.20.1" not in state["client_upgrade"]["releases"]["Android"]
+checker.check_client_upgrade(state)
+assert "3.20.1" in state["client_upgrade"]["probed"], state["client_upgrade"]["probed"]  # still watched
+accepted = {"3.18.1", "3.19.1", "3.20.1"}
+checker.check_client_upgrade(state)
+assert "v3.20.1</b> is now accepted (Android and iOS)" in sent[-1] and "rolled back" not in sent[-1], sent
+
+# Pulled on one platform only
+accepted = {1: {"3.18.1", "3.19.1"}, 2: {"3.18.1", "3.19.1", "3.20.1"}}
+checker.check_client_upgrade(state)
+assert "New version pulled (Android only)</b>" in sent[-1], sent
+
+# History: every change with time, platform, version and event
+h = state["client_upgrade"]["history"]
+assert all(set(e) == {"time", "platform", "version", "event"} and e["time"].endswith("+00:00") for e in h), h
+assert [(e["platform"], e["version"], e["event"]) for e in h] == [
+    ("Android", "3.18.1", "baseline"), ("Android", "3.19.1", "baseline"),
+    ("iOS", "3.18.1", "baseline"), ("iOS", "3.19.1", "baseline"),
+    ("Android", "3.20.1", "accepted"), ("iOS", "3.20.1", "accepted"),
+    ("Android", "3.20.1", "pulled"), ("iOS", "3.20.1", "pulled"),
+    ("Android", "3.20.1", "accepted"), ("iOS", "3.20.1", "accepted"),
+    ("Android", "3.20.1", "pulled")], h
+
 # App Store message line
 accepted = {"3.22.1"}
 assert "already accept" in checker.server_status_line("3.22.1") and "don't accept" in checker.server_status_line("3.23.1")
