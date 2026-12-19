@@ -67,6 +67,7 @@ Source is either `Ingress News` or `Support Center`.
 | New merch product | 🛍️ `[Ingress Merch] New product:` with price and stock |
 | Changed merch product | ✏️ / 📦 `[Ingress Merch] Product updated:` with `old → new` per changed field (📦 = stock only) |
 | Merch product removed | 🗑️ `[Ingress Merch] Product removed:` |
+| New Betaspike admin build | 🚀 `[Betaspike] New version deployed` with `old → new` commit hash and build time (from [`/version`](https://betaspike.admin.ingress.com/version)) |
 | Shop closed / reopened | 🔒 `[Ingress Merch] Shop closed` / 🔓 `[Ingress Merch] Shop reopened:` (while closed, the shop is only rechecked every 30 min) |
 
 Recurring events (First Saturday, Second Sunday) moving to their next date and events leaving the calendar after they end are silent.

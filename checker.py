@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ingress news, support center, App Store, events calendar and merch shop change monitor. Sends Telegram notifications on changes."""
+"""Ingress news, support center, App Store, Betaspike version, events calendar and merch shop change monitor. Sends Telegram notifications on changes."""
 
 import difflib
 import hashlib
@@ -32,6 +32,7 @@ ZENDESK_API_URL = "https://support.ingress.com/api/v2/help_center/en-us/articles
 ITUNES_LOOKUP_URL = "https://itunes.apple.com/lookup?id=576505181&country=us"
 EVENTS_URL = "https://prod-ingress.ingress.com/plfe/events"
 SHOP_URL = "https://ingressmerch.myshopify.com"
+BETASPIKE_VERSION_URL = "https://betaspike.admin.ingress.com/version"
 STATE_FILE = Path(__file__).parent / "state.json"
 LOCK_FILE = Path(__file__).parent / ".lock"
 FULL_SCAN_INTERVAL = 3600  # seconds (1 hour)
@@ -502,6 +503,47 @@ def check_app_store(state: dict, baseline_mode: bool = False) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Betaspike admin version
+# ---------------------------------------------------------------------------
+
+def check_betaspike(state: dict) -> None:
+    """Notify when the betaspike admin backend reports a new build (commit hash + build time)."""
+    try:
+        resp = fetch(BETASPIKE_VERSION_URL)
+    except RateLimitError as exc:
+        log.error("(Betaspike) Rate limited, skipping: %s", exc)
+        return
+    if not resp or resp.status_code != 200:
+        log.warning("(Betaspike) Failed to fetch version (HTTP %s)", resp.status_code if resp is not None else "none")
+        return
+    lines = resp.text.split()
+    if len(lines) < 2 or not re.fullmatch(r"[0-9a-f]{7,40}", lines[0]):
+        log.warning("(Betaspike) Unexpected response: %r", resp.text[:200])
+        return
+    commit, built = lines[0], " ".join(lines[1:])  # e.g. "2026.12.14 11:02:12 PDT"
+
+    stored = state.get("betaspike")
+    if stored is None:
+        state["betaspike"] = {"commit": commit, "built": built, "last_changed": now_iso()}
+        log.info("(Betaspike) Baseline saved: %s (%s)", commit[:10], built)
+        return
+    if stored["commit"] == commit:
+        log.info("(Betaspike) No change: %s (%s)", commit[:10], built)
+        return
+    # ponytail: compares the "YYYY.MM.DD HH:MM:SS" prefix as text and ignores the PDT/PST suffix,
+    # so only a build within an hour of the DST switch could be misjudged
+    if built[:19] < stored["built"][:19]:
+        log.warning("(Betaspike) Ignoring older build %s (%s), have %s (%s)",
+                    commit[:10], built, stored["commit"][:10], stored["built"])
+        return
+    log.info("NEW [Betaspike]: %s (%s) -> %s (%s)", stored["commit"][:10], stored["built"], commit[:10], built)
+    send_message(f"🚀 <b>[Betaspike] New version deployed</b>\n"
+                 f"<b>Commit:</b> <code>{stored['commit']}</code> → <code>{commit}</code>\n"
+                 f"<b>Built:</b> {escape(stored['built'], quote=False)} → {escape(built, quote=False)}")
+    state["betaspike"] = {"commit": commit, "built": built, "last_changed": now_iso()}
+
+
+# ---------------------------------------------------------------------------
 # Events calendar
 # ---------------------------------------------------------------------------
 
@@ -941,9 +983,10 @@ def run() -> None:
         log.info("(News Blog) Done: %d new, %d edited, %d unchanged",
                  news_counts["new"], news_counts["edited"], news_counts["unchanged"])
 
-    # Support center, App Store and events are checked every run (single lightweight requests each)
+    # Support center, App Store, Betaspike and events are checked every run (single lightweight requests each)
     check_support_articles(state, baseline_mode)
     check_app_store(state, baseline_mode)
+    check_betaspike(state)
     check_events(state)
     check_shop(state)
 
