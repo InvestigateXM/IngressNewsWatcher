@@ -51,10 +51,12 @@ This crawls all pages and saves a `state.json` baseline. No notifications are se
 
 ## Notifications
 
+Article snapshots keep formatting (bold, strikethrough, highlights, links, images, merged table cells), so formatting-only edits are caught too. To also save each new or edited article in the Wayback Machine, put archive.org API keys ([get them here](https://archive.org/account/s3.php)) into `.env` as `ARCHIVE_ORG_ACCESS_KEY` / `ARCHIVE_ORG_SECRET_KEY`. Without keys, archiving is skipped (anonymous Save Page Now requests are refused from most server IPs).
+
 | Event | Message |
 |-------|---------|
-| New article | 🆕 `[Source] New article:` with link |
-| Edited article | ✏️ `[Source] Article updated:` with link + diff `.txt` attachment |
+| New article | 🆕 `[Source] New article:` with link (+ 🗄 Wayback Machine link if archiving is set up) |
+| Edited article | ✏️ `[Source] Article updated:` with link, a title change if any, the number of changed/added/removed blocks and the sections they're in, plus an `.html` report: **Changes** (each changed block before/after with its formatting, removed words red, added words green, formatting changes yellow, a *Show in article* link), **Full article** (current version with changes marked) and **Previous version**. Images are embedded so the file also works offline / on phones |
 | Deleted article | 🗑️ `[Source] Article removed:` with link |
 
 Source is either `Ingress News` or `Support Center`.

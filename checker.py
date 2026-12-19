@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Ingress news, support center, App Store, Betaspike version, events calendar and merch shop change monitor. Sends Telegram notifications on changes."""
 
+import base64
+import copy
 import difflib
 import hashlib
 import json
@@ -9,10 +11,11 @@ import os
 import re
 import sys
 import time
-from html import escape
+from html import escape, unescape
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urldefrag, urljoin
 
 try:
     import fcntl
@@ -21,7 +24,7 @@ except ImportError:
     _FCNTL_AVAILABLE = False  # Windows — locking skipped
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, NavigableString
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -181,21 +184,103 @@ def extract_content(html: str) -> tuple[str, str, str]:
         if "share" in classes:
             tag.decompose()
 
-    # Strip class attributes — CSS module hashes change on every CSS rebuild
-    for tag in article.find_all(True):
-        tag.attrs.pop("class", None)
-
-    # Replace img tags with a text placeholder so image changes are detected in the hash/diff
-    for img in article.find_all("img"):
-        src = img.get("src", "")
-        img.replace_with(f"\n[Image: {src}]\n" if src else "")
-
     title_tag = article.find("h1", id="news-title")
     title = title_tag.get_text(strip=True) if title_tag else ""
 
-    content_text = article.get_text(separator="\n", strip=True)
+    content_text = html_to_md(article)
     content_hash = hashlib.sha256(content_text.encode()).hexdigest()
     return title, content_hash, content_text
+
+
+# Snapshot format stored in state["articles"/"support_articles"][...]["format"]. Entries without it hold
+# the older plain-text snapshot and are re-baselined silently instead of being reported as edited.
+CONTENT_FORMAT = "md2"
+_MD_INLINE = {"strong": "**", "b": "**", "em": "*", "i": "*", "u": "__", "mark": "==",
+              "del": "~~", "s": "~~", "strike": "~~", "code": "`"}
+_MD_SKIP = {"script", "style", "svg", "link", "source", "noscript"}
+_MD_BLOCK = {"p", "div", "figure", "figcaption", "table", "thead", "tbody", "ul", "ol", "blockquote",
+             "section", "header", "footer", "pre"}
+
+
+def html_to_md(el) -> str:
+    """Render article HTML as a Markdown-like snapshot, one block per line. Formatting
+    (bold, strikethrough, highlight, links, images, headings, table rows) stays visible as
+    markers, so a formatting-only change alters the hash and shows up in the diff.
+    CSS classes are ignored: their module hashes change on every site rebuild.
+    Ids that links in the article point to are kept ("## Heading {#id}", or a "{#id}" line),
+    so the report can jump to them."""
+    refs = {a["href"].split("#", 1)[1] for a in el.find_all("a", href=True) if "#" in a["href"]}
+    lines = (line.strip() for line in _md(el, refs).split("\n"))
+    return "\n".join(line for line in lines if line)
+
+
+def _without_id(el):
+    """Copy of el without its id, so _md doesn't emit the anchor twice."""
+    el = copy.copy(el)
+    del el["id"]
+    return el
+
+
+def _md_table(table, refs: set) -> str:
+    """One line per row. A merged cell (rowspan/colspan) is repeated in every position it covers,
+    prefixed "↑ " (covered from above) or "← " (from the left): each row stays readable on its own,
+    and the report can rebuild the merged cells."""
+    rows = [tr for tr in table.find_all("tr") if tr.find_parent("table") is table]
+    grid: dict[tuple[int, int], str] = {}
+    for r, tr in enumerate(rows):
+        c = 0
+        for cell in tr.find_all(["td", "th"], recursive=False):
+            while (r, c) in grid:
+                c += 1
+            text = re.sub(r" {2,}", " ", _md(cell, refs).strip().replace("\n", " / ")).replace("|", "¦")
+            span = lambda a: min(int(a) if str(a).isdigit() and int(a) > 0 else 1, 100)
+            rs, cs = span(cell.get("rowspan", 1)), span(cell.get("colspan", 1))
+            for dr in range(min(rs, len(rows) - r)):
+                for dc in range(cs):
+                    grid[(r + dr, c + dc)] = text if not (dr or dc) else ("↑ " if dr else "← ") + text
+            c += cs
+    width = max((c for _, c in grid), default=-1) + 1
+    return "".join("\n| " + " | ".join(grid.get((r, c), "") for c in range(width)) + " |\n"
+                   for r in range(len(rows)))
+
+
+def _md(el, refs: set = frozenset()) -> str:
+    if isinstance(el, NavigableString):
+        return "" if isinstance(el, Comment) else re.sub(r"\s+", " ", str(el))
+    name = el.name
+    if name in _MD_SKIP:
+        return ""
+    anchor = el.get("id") if el.get("id") in refs else None
+    if anchor and not re.fullmatch(r"h[1-6]", name):
+        return f"\n{{#{anchor}}}\n" + _md(_without_id(el), refs)
+    if name == "table":
+        return _md_table(el, refs)
+    if name == "img":
+        return f'\n![{el.get("alt", "")}]({el.get("src", "")})\n' if el.get("src") else ""
+    if name == "br":
+        return "\n"
+    if name == "hr":
+        return "\n---\n"
+    if name == "eve-date-format" and el.get("timestamp", "").isdigit():
+        day = datetime.fromtimestamp(int(el["timestamp"]) / 1000, timezone.utc).date()
+        return f"\n[Date: {day.isoformat()}]\n"
+    inner = "".join(_md(c, refs) for c in el.children)
+    core = inner.strip()
+    # keep the whitespace around inline markers so "a <b>b</b> c" doesn't become "a**b**c"
+    lead, trail = inner[:len(inner) - len(inner.lstrip())], inner[len(inner.rstrip()):]
+    if name in _MD_INLINE:
+        m = _MD_INLINE[name]
+        return f"{lead}{m}{core}{m}{trail}" if core else inner
+    if name == "a" and el.get("href"):
+        return f'{lead}[{core}]({el["href"]}){trail}'
+    if re.fullmatch(r"h[1-6]", name):
+        return f'\n{"#" * int(name[1])} {core}{f" {{#{anchor}}}" if anchor else ""}\n'
+    if name == "li":
+        # ponytail: nested list items come out flat (no indentation); fine for diffing
+        return f"\n- {core}\n"
+    if name in _MD_BLOCK:
+        return f"\n{inner}\n"
+    return inner
 
 
 # ---------------------------------------------------------------------------
@@ -258,11 +343,11 @@ def send_message(text: str) -> None:
     )
 
 
-def send_document(caption: str, filename: str, content: bytes) -> None:
+def send_document(caption: str, filename: str, content: bytes, mime: str = "text/plain") -> None:
     _tg_post(
         "sendDocument",
         data={"chat_id": _tg_chat(), "caption": caption, "parse_mode": "HTML"},
-        files={"document": (filename, content, "text/plain")},
+        files={"document": (filename, content, mime)},
     )
 
 
@@ -270,26 +355,412 @@ def send_document(caption: str, filename: str, content: bytes) -> None:
 # Notifications
 # ---------------------------------------------------------------------------
 
+def archive(url: str) -> str:
+    """Ask the Wayback Machine to save url (Save Page Now 2, needs archive.org API keys in .env).
+    Returns a link to the capture closest to now, which becomes this capture once the Wayback Machine
+    has processed it, or "" if archiving is off or failed."""
+    keys = os.environ.get("ARCHIVE_ORG_ACCESS_KEY", ""), os.environ.get("ARCHIVE_ORG_SECRET_KEY", "")
+    if not all(keys):
+        return ""
+    try:
+        r = requests.post("https://web.archive.org/save", timeout=30,
+                          headers={"Accept": "application/json", "Authorization": f"LOW {keys[0]}:{keys[1]}"},
+                          data={"url": url, "skip_first_archive": "1"})
+        body = r.json() if r.headers.get("Content-Type", "").startswith("application/json") else {}
+        if r.ok and body.get("job_id"):
+            log.info("Archive requested for %s (job %s)", url, body["job_id"])
+            return f"https://web.archive.org/web/{datetime.now(timezone.utc):%Y%m%d%H%M%S}/{url}"
+        log.warning("Archive request for %s failed: HTTP %d %s", url, r.status_code, body or r.text[:200])
+    except (requests.RequestException, ValueError) as exc:
+        log.warning("Archive request for %s failed: %s", url, exc)
+    return ""
+
+
+def _archive_line(url: str) -> str:
+    link = archive(url)
+    return f'\n🗄 <a href="{link}">Wayback Machine copy</a>' if link else ""
+
+
 def notify_new(url: str, title: str, source: str) -> None:
     log.info("NEW [%s]: %s", source, url)
-    send_message(f'🆕 <b>[{source}] New article:</b> <a href="{url}">{title}</a>')
+    send_message(f'🆕 <b>[{source}] New article:</b> <a href="{url}">{title}</a>{_archive_line(url)}')
 
 
-def notify_edited(url: str, title: str, old_text: str, new_text: str, source: str, key: str) -> None:
+# ---------------------------------------------------------------------------
+# Edit report: a standalone HTML file rebuilt from the Markdown-like snapshots
+# ---------------------------------------------------------------------------
+
+# Images are one token; a link is "[" … text tokens … "](url)" so its text diffs word by word
+_TOKEN = re.compile(r"!\[[^\]]*\]\([^)\s]*\)|\]\([^)\s]*\)|\*\*|__|==|~~|\*|`|\s+|[^\W_]+|\S")
+_IMAGE = re.compile(r"!\[([^\]]*)\]\(([^)\s]*)\)")
+_LINK_END = re.compile(r"\]\(([^)\s]*)\)")
+_MARK = {"**": "b", "__": "u", "==": "mark", "~~": "s", "*": "i", "`": "code"}
+
+
+def _kind(line: str) -> tuple[str, str]:
+    """Block type of a snapshot line and its content without the prefix (and without a heading's {#id})."""
+    if m := re.fullmatch(r"(#{1,6}) (.*?)(?: \{#[^}\s]+\})?", line):
+        return f"h{len(m[1])}", m[2]
+    if m := re.fullmatch(r"\{#([^}\s]+)\}", line):
+        return "anchor", m[1]
+    if line.startswith("- "):
+        return "li", line[2:]
+    if line.startswith("| ") and line.endswith(" |"):
+        return "tr", line[2:-2]
+    if line == "---":
+        return "hr", ""
+    return "p", line
+
+
+def _anchor(line: str) -> str:
+    """The id a snapshot line carries ("## Heading {#id}" or "{#id}"), else ""."""
+    m = re.search(r"\{#([^}\s]+)\}$", line)
+    return m[1] if m else ""
+
+
+def _href(href: str, base: str, view: str) -> str:
+    """Absolute link target; a link to an anchor on the article itself jumps within the report instead
+    (to the Previous version tab from there, otherwise to the Full article tab)."""
+    target = urljoin(base, href)
+    page, frag = urldefrag(target)
+    if frag and page == urldefrag(base)[0]:
+        return f'#{"p" if view == "p" else "f"}-{frag}'
+    return target
+
+
+def _render_tokens(toks: list[tuple[str, str]], side: str, base: str, view: str = "c") -> str:
+    """Render (token, status) pairs as HTML. status is '' (unchanged), 'del' or 'ins'.
+    side 'old' skips inserted tokens, 'new' skips deleted ones, 'both' shows both inline.
+    Markers (**, ~~, …) switch formatting on and off; a marker that was itself added or removed
+    flags the text it covers as a formatting change. Same for a link whose target changed."""
+    vis = [(t, st) for t, st in toks if not (side == "old" and st == "ins" or side == "new" and st == "del")]
+    out, active, link = [], {}, None  # active: tag -> formatting changed?; link: (href, changed)
+    for i, (tok, st) in enumerate(vis):
+        if tok in _MARK:
+            # ponytail: a literal "*" or "`" in article text toggles formatting; closed at line end
+            tag = _MARK[tok] if not (side == "both" and st == "del") else "x" + _MARK[tok]
+            if tag in active:
+                del active[tag]
+            else:
+                active[tag] = bool(st)
+            continue
+        if tok == "[" and link is None:
+            close = next((j for j in range(i + 1, len(vis)) if _LINK_END.fullmatch(vis[j][0])), None)
+            if close is not None:
+                ends = [vis[close]]  # 'both' may hold the old and the new target next to each other
+                while close + len(ends) < len(vis) and _LINK_END.fullmatch(vis[close + len(ends)][0]):
+                    ends.append(vis[close + len(ends)])
+                link = (_LINK_END.fullmatch(ends[-1][0])[1], bool(st) or any(s for _, s in ends))
+                continue
+        if link and _LINK_END.fullmatch(tok):
+            if i + 1 == len(vis) or not _LINK_END.fullmatch(vis[i + 1][0]):
+                link = None
+            continue
+        if m := _IMAGE.fullmatch(tok):
+            html = f'<img src="{escape(urljoin(base, m[2]))}" alt="{escape(m[1])}" loading="lazy">'
+        else:
+            html = escape(tok, quote=False)
+        for tag in active:
+            if not tag.startswith("x"):
+                html = f"<{tag}>{html}</{tag}>"
+        if link:
+            html = f'<a href="{escape(_href(link[0], base, view))}">{html}</a>'
+        cls = st or ("fmt" if any(active.values()) or (link and link[1]) else "")
+        if cls and out and out[-1].startswith(f'<span class="{cls}">'):
+            out[-1] = out[-1][:-len("</span>")] + html + "</span>"  # one highlight per changed run
+        else:
+            out.append(f'<span class="{cls}">{html}</span>' if cls else html)
+    return "".join(out)
+
+
+def _cells(toks: list[tuple[str, str]], side: str, base: str, view: str) -> list[tuple[str, str]]:
+    """Split a table row's tokens at its | separators and render each cell.
+    Returns (html, cont): cont is "↑" / "←" for a position covered by a merged cell, else ""."""
+    if side == "both":
+        toks = [t for t in toks if t != ("|", "del")]  # a removed separator: its text joins the neighbour cell
+    toks = [t for t in toks if not (side == "old" and t[1] == "ins" or side == "new" and t[1] == "del")]
+    cells, cur = [], []
+    for t in toks:
+        if t[0] == "|":
+            cells.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    out = []
+    for c in cells + [cur]:
+        words = [i for i, t in enumerate(c) if not t[0].isspace()]
+        cont = c[words[0]][0] if words and c[words[0]][0] in ("↑", "←") else ""
+        out.append((_render_tokens(c[words[0] + 1:] if cont else c, side, base, view).strip(), cont))
+    return out
+
+
+def _block(kind: str, toks: list[tuple[str, str]], side: str, base: str, view: str, anchor: str):
+    """HTML for one block; for a table row, its list of cells (see _cells). view is the report tab:
+    'c' changes, 'f' full article, 'p' previous version; the last two carry the article's anchors."""
+    aid = f' id="{escape(view)}-{escape(anchor)}"' if anchor and view != "c" else ""
+    if kind == "tr":
+        return _cells(toks, side, base, view)
+    if kind == "hr":
+        return "<hr>"
+    if kind == "anchor":
+        return f"<span{aid}></span>"
+    return f"<{kind}{aid}>{_render_tokens(toks, side, base, view)}</{kind}>"
+
+
+def _line_html(old: str | None, new: str | None, side: str, base: str, view: str = "c"):
+    """One snapshot line as an HTML block (cells for a table row). Given both versions, changed words are marked."""
+    if old is None or new is None:
+        line = new if old is None else old
+        kind, body = _kind(line)
+        toks = [] if kind == "anchor" else [(t, "") for t in _TOKEN.findall(body)]
+        return _block(kind, toks, side, base, view, _anchor(line))
+    (ka, a), (kb, b) = _kind(old), _kind(new)
+    ta, tb = _TOKEN.findall(a), _TOKEN.findall(b)
+    toks = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ta, tb, autojunk=False).get_opcodes():
+        if op == "equal":
+            toks += [(t, "") for t in ta[i1:i2]]
+        else:
+            toks += [(t, "del") for t in ta[i1:i2]] + [(t, "ins") for t in tb[j1:j2]]
+    html = _block(ka if side == "old" else kb, toks, side, base, view, _anchor(old if side == "old" else new))
+    if ka == kb or isinstance(html, list):
+        return html
+    return f'<div class="fmt">{html}</div>'  # block type changed, e.g. text -> heading
+
+
+def _table(rows: list[tuple[list, str, str]], merge: bool) -> str:
+    """rows: (cells, css class). The first row is the header. merge=True rebuilds merged cells
+    (rowspan/colspan); merge=False shows every position, the covered ones greyed out."""
+    out = []
+    for r, (cells, cls, aid) in enumerate(rows):
+        tag, tds = ("th" if r == 0 else "td"), []
+        for c, (html, cont) in enumerate(cells):
+            attrs = ""
+            if merge:
+                if cont:
+                    continue
+                rs = 1
+                while r + rs < len(rows) and c < len(rows[r + rs][0]) and rows[r + rs][0][c][1] == "↑":
+                    rs += 1
+                cs = 1
+                while c + cs < len(cells) and cells[c + cs][1] == "←":
+                    cs += 1
+                attrs = (f' rowspan="{rs}"' if rs > 1 else "") + (f' colspan="{cs}"' if cs > 1 else "")
+            elif cont:  # repeated part of a merged cell: greyed out, a few lines are enough for context
+                attrs, html = ' class="cont"', f'<div class="clip">{html}</div>'
+            tds.append(f"<{tag}{attrs}>{html}</{tag}>")
+        attrs = (f' class="{cls}"' if cls else "") + (f' id="{aid}"' if aid else "")
+        out.append(f"<tr{attrs}>" + "".join(tds) + "</tr>")
+    return f'<div class="scroll"><table>{"".join(out)}</table></div>'
+
+
+def _group(items: list[tuple[str, object, str]], merge: bool = True) -> str:
+    """Join (kind, html, css class) blocks, wrapping runs of table rows / list items in their
+    table / list. The first row of each table is shown as its header."""
+    items = [(*it, "")[:4] for it in items]
+    out, i = [], 0
+    while i < len(items):
+        kind, html, cls, aid = items[i]
+        if kind not in ("tr", "li"):
+            attrs = (f' class="{cls}"' if cls else "") + (f' id="{aid}"' if aid else "")
+            out.append(f"<div{attrs}>{html}</div>" if attrs else html)
+            i += 1
+            continue
+        j = i
+        while j < len(items) and items[j][0] == kind:
+            j += 1
+        if kind == "tr":
+            out.append(_table([(h, c, a) for _, h, c, a in items[i:j]], merge))
+        else:
+            lis = (h.replace("<li", "<li" + (f' class="{c}"' if c else "") + (f' id="{a}"' if a else ""), 1)
+                   for _, h, c, a in items[i:j])
+            out.append(f'<ul>{"".join(lis)}</ul>')
+        i = j
+    return "\n".join(out)
+
+
+def _table_header(lines: list[str], i: int) -> str | None:
+    """The first row of the table that snapshot line i belongs to (None if i is that row)."""
+    k = i
+    while k > 0 and _kind(lines[k - 1])[0] == "tr":
+        k -= 1
+    return lines[k] if k < i else None
+
+
+_REPORT_CSS = """
+:root{--bg:#f5f6f8;--card:#fff;--fg:#1f2328;--mute:#656d76;--line:#d0d7de;--ins:#ccf3d6;--insfg:#0a5d24;
+--del:#ffd8d6;--delfg:#8e1519;--fmt:#fff0b3;--acc:#0969da}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;--mute:#8d96a0;--line:#30363d;
+--ins:#1d4428;--insfg:#aff5b4;--del:#4c1d1d;--delfg:#ffc1bd;--fmt:#4a3c0d;--acc:#4493f8}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:980px;margin:auto;padding:16px}a{color:var(--acc)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:12px 0}
+h1.t{font-size:1.3em;margin:.2em 0}.meta{color:var(--mute);font-size:.9em}
+.stats span{display:inline-block;margin:6px 6px 0 0;padding:2px 10px;border-radius:99px;font-size:.85em;font-weight:600}
+.s-chg{background:var(--fmt)}.s-add{background:var(--ins);color:var(--insfg)}.s-rem{background:var(--del);color:var(--delfg)}
+.legend{font-size:.85em;color:var(--mute)}.legend span{padding:0 4px;border-radius:3px;margin-right:8px}
+.ins{background:var(--ins);color:var(--insfg);text-decoration:none;border-radius:2px}
+.del{background:var(--del);color:var(--delfg);text-decoration:line-through;border-radius:2px}
+.fmt{background:var(--fmt);border-radius:2px;box-shadow:0 0 0 1px #d4a72c55}
+.tabs{display:flex;gap:6px;margin-top:14px;flex-wrap:wrap}
+.tabs a{padding:7px 14px;border:1px solid var(--line);border-radius:8px;background:var(--card);font-weight:600;font-size:.95em;color:var(--fg);text-decoration:none}
+.tabs a.l1,.wrap:has(#article:target,#article :target) .tabs a.l2,.wrap:has(#previous:target,#previous :target) .tabs a.l3{background:var(--acc);color:#fff;border-color:var(--acc)}
+.wrap:has(#article:target,#article :target,#previous:target,#previous :target) .tabs a.l1{background:var(--card);color:var(--fg);border-color:var(--line)}
+.view{display:none}.v1{display:block}.view:target{display:block}.view:has(:target){display:block}
+.wrap:has(#article:target,#article :target,#previous:target,#previous :target) .v1{display:none}
+.doc :target{scroll-margin-top:16px;outline:2px solid var(--acc);outline-offset:3px;border-radius:4px}
+.hunk .jump{float:right;font-size:.85em;font-weight:600;padding:8px 14px 0}
+.hunk{background:var(--card);border:1px solid var(--line);border-radius:10px;margin:12px 0;overflow:hidden}
+.hunk .ctx{padding:8px 14px;color:var(--mute);font-size:.9em;border-bottom:1px dashed var(--line)}
+.pair{display:grid;grid-template-columns:1fr 1fr}.pair.one{grid-template-columns:1fr}
+.side{padding:10px 14px;min-width:0}.side+.side{border-left:1px solid var(--line)}
+.side .lbl{font-size:.75em;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);margin-bottom:4px}
+.side.old .lbl{color:var(--delfg)}.side.new .lbl{color:var(--insfg)}
+.side.removed{background:color-mix(in srgb,var(--del) 35%,transparent)}.side.added{background:color-mix(in srgb,var(--ins) 35%,transparent)}
+@media(max-width:720px){.pair{grid-template-columns:1fr}.side+.side{border-left:0;border-top:1px solid var(--line)}}
+.side p,.side h1,.side h2,.side h3,.side h4,.side h5,.side h6,.side ul{margin:.2em 0}
+.doc{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 18px}
+.doc .c-chg,.doc tr.c-chg td{box-shadow:inset 4px 0 0 #d4a72c}.doc .c-add,.doc tr.c-add td{box-shadow:inset 4px 0 0 #2da44e;background:color-mix(in srgb,var(--ins) 30%,transparent)}
+.doc .c-rem,.doc tr.c-rem td{box-shadow:inset 4px 0 0 #cf222e;background:color-mix(in srgb,var(--del) 30%,transparent);text-decoration:line-through;opacity:.8}
+.doc>div.c-chg,.doc>div.c-add,.doc>div.c-rem{padding-left:10px;margin-left:-10px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;margin:.4em 0;font-size:.92em}
+th,td{min-width:7em;border:1px solid var(--line);padding:4px 8px;text-align:left;vertical-align:top}th{background:color-mix(in srgb,var(--line) 40%,transparent)}
+img{max-width:100%;height:auto;border-radius:6px}td.cont,th.cont{color:var(--mute);font-style:italic}
+.clip{max-height:5em;overflow:hidden;-webkit-mask-image:linear-gradient(#000 55%,transparent);mask-image:linear-gradient(#000 55%,transparent)}
+.hunk .sec{padding:8px 14px 0;font-weight:700;font-size:.9em}mark{background:#ffe066;color:#000}code{font-size:.9em}
+"""
+
+
+def build_edit_report(url: str, title: str, source: str, old_text: str, new_text: str) -> tuple[str, dict, list[str]]:
+    """Standalone HTML page showing what changed between two snapshots, with formatting.
+    Returns (html, counts, section names). Pure HTML/CSS: tabs switch via link targets (:target / :has),
+    so it also works in viewers without JS; without :has support the Changes tab simply stays visible."""
+    a, b = old_text.splitlines(), new_text.splitlines()
+    ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    counts = {"changed": 0, "added": 0, "removed": 0}
+    hunks, full = [], []
+
+    jumps = 0
+
+    def ctx_html(lines, idx):
+        return f'<div class="ctx">{_group([(_kind(lines[idx])[0], _line_html(lines[idx], None, "new", url), "")])}</div>'
+
+    def side(cls, lbl, lines, idx, html):
+        header = _table_header(lines, idx) if _kind(lines[idx])[0] == "tr" else None
+        items = ([("tr", _line_html(header, None, "new", url), "")] if header else []) + [(_kind(lines[idx])[0], html, "")]
+        return f'<div class="side {cls}"><div class="lbl">{lbl}</div>{_group(items, merge=False)}</div>'
+
+    def section(lines, idx):
+        """Text of the last heading at or before line idx."""
+        for k in range(min(idx, len(lines) - 1), -1, -1):
+            if _kind(lines[k])[0].startswith("h"):
+                return k, _plain(_kind(lines[k])[1])
+        return None, ""
+
+    sections = []
+    for n, (op, i1, i2, j1, j2) in enumerate(ops):
+        if op == "equal":
+            full += [(_kind(l)[0], _line_html(l, None, "new", url, "f"), "") for l in b[j1:j2]]
+            continue
+        jumps += 1
+        first_full = len(full)  # the hunk's first block in the full article gets the jump target
+        sec_line, sec = section(b, j1) if j1 < len(b) else section(a, i1)
+        if sec and sec not in sections:
+            sections.append(sec)
+        prev = ops[n - 1] if n else None
+        show_ctx = prev and prev[0] == "equal" and _kind(b[j1 - 1])[0] != "tr" and sec_line != j1 - 1
+        ctx = (f'<a class="jump" href="#f-chg-{jumps}">Show in article ↓</a>'
+               + (f'<div class="sec">§ {escape(sec, quote=False)}</div>' if sec else "<div class=\"sec\">&nbsp;</div>")) + (ctx_html(b, j1 - 1) if show_ctx else "")
+        pairs = min(i2 - i1, j2 - j1)
+        parts = []
+        for k in range(pairs):
+            o, nw = a[i1 + k], b[j1 + k]
+            counts["changed"] += 1
+            parts.append('<div class="pair">' + side("old", "Before", a, i1 + k, _line_html(o, nw, "old", url))
+                         + side("new", "After", b, j1 + k, _line_html(o, nw, "new", url)) + "</div>")
+            full.append((_kind(nw)[0], _line_html(o, nw, "both", url, "f"), "c-chg"))
+        for k in range(i1 + pairs, i2):
+            counts["removed"] += 1
+            parts.append('<div class="pair one">' + side("old removed", "Removed", a, k, _line_html(a[k], None, "old", url)) + "</div>")
+            full.append((_kind(a[k])[0], _line_html(a[k], None, "old", url, "f"), "c-rem"))
+        for k in range(j1 + pairs, j2):
+            counts["added"] += 1
+            parts.append('<div class="pair one">' + side("new added", "Added", b, k, _line_html(b[k], None, "new", url)) + "</div>")
+            full.append((_kind(b[k])[0], _line_html(b[k], None, "new", url, "f"), "c-add"))
+        if first_full < len(full):
+            full[first_full] = (*full[first_full][:3], f"f-chg-{jumps}")
+        hunks.append(f'<div class="hunk">{ctx}{"".join(parts)}</div>')
+
+    stats = "".join(f'<span class="s-{c}">{n} {label}</span>' for c, n, label in (
+        ("chg", counts["changed"], "changed"), ("add", counts["added"], "added"), ("rem", counts["removed"], "removed")) if n)
+    old_doc = _group([(_kind(l)[0], _line_html(l, None, "old", url, "p"), "") for l in a])
+    page = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Changed: {escape(title)}</title><style>{_REPORT_CSS}</style></head><body><div class="wrap">
+<div class="card"><div class="meta">{escape(source)} · detected {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC</div>
+<h1 class="t"><a href="{escape(url)}">{escape(title)}</a></h1><div class="stats">{stats}</div>
+{f'<div class="meta" style="margin-top:6px">In: {escape(", ".join(sections))}</div>' if sections else ""}
+<div class="legend" style="margin-top:8px"><span class="del">removed text</span><span class="ins">added text</span><span class="fmt">formatting changed</span></div></div>
+<div class="tabs"><a href="#changes" class="l1">Changes</a><a href="#article" class="l2">Full article</a><a href="#previous" class="l3">Previous version</a></div>
+<div class="view v1" id="changes">{"".join(hunks) or '<div class="card">No visible changes.</div>'}</div>
+<div class="view v2" id="article"><div class="doc">{_group(full)}</div></div>
+<div class="view v3" id="previous"><div class="doc">{old_doc}</div></div>
+</div></body></html>"""
+    return page, counts, sections
+
+
+def _plain(md: str) -> str:
+    """Snapshot text without links targets and formatting markers, e.g. for a heading."""
+    return re.sub(r"\*\*|__|==|~~|[*`\[]", "", re.sub(r"\]\([^)\s]*\)", "", md)).strip()
+
+
+def _embed_images(page: str, budget: int = 15_000_000) -> str:
+    """Inline <img> sources as data: URIs, since phone file viewers don't load remote images.
+    Google-hosted images are fetched at 1000px wide. Images that fail or exceed the budget stay remote."""
+    done: dict[str, str] = {}
+    left = budget
+
+    def inline(m):
+        nonlocal left
+        src = m[1]
+        if src not in done:
+            done[src] = src
+            url = unescape(src)
+            if "googleusercontent.com/" in url:
+                url = re.sub(r"=[\w-]*$", "", url) + "=w1000"
+            try:
+                r = SESSION.get(url, timeout=15)
+                ctype = r.headers.get("Content-Type", "").split(";")[0]
+                if r.ok and ctype.startswith("image/") and len(r.content) <= left:
+                    left -= len(r.content)
+                    done[src] = f"data:{ctype};base64,{base64.b64encode(r.content).decode()}"
+            except requests.RequestException as exc:
+                log.warning("Could not embed image %s: %s", url, exc)
+        return f'<img src="{done[src]}"'
+
+    return re.sub(r'<img src="([^"]+)"', inline, page)
+
+
+def notify_edited(url: str, title: str, old_text: str, new_text: str, source: str, key: str,
+                  old_title: str = "") -> None:
+    """Send the edit as a standalone HTML report: changed blocks before/after with their formatting,
+    the full article with changes highlighted, and the previous version."""
     log.info("EDITED [%s]: %s (%d -> %d chars)", source, url, len(old_text), len(new_text))
-
-    old_lines = [l + "\n" for l in old_text.splitlines()]
-    new_lines = [l + "\n" for l in new_text.splitlines()]
-    diff_lines = list(difflib.unified_diff(old_lines, new_lines, fromfile="before", tofile="after", n=3))
-    diff_text = "".join(diff_lines)
-
-    caption = f'✏️ <b>[{source}] Article updated:</b> <a href="{url}">{title}</a>'
-
-    if diff_text.strip():
-        safe_name = re.sub(r"[^a-z0-9-]", "-", key.lstrip("/")) + ".txt"
-        send_document(caption, safe_name, diff_text.encode("utf-8"))
-    else:
-        send_message(caption)
+    header = f'✏️ <b>[{source}] Article updated:</b> <a href="{url}">{escape(title, quote=False)}</a>'
+    if old_title and old_title != title:
+        header += f"\n<b>Title:</b> <s>{escape(old_title, quote=False)}</s> → {escape(title, quote=False)}"
+    header += _archive_line(url)
+    page, counts, sections = build_edit_report(url, title, source, old_text, new_text)
+    if not any(counts.values()):
+        send_message(header)
+        return
+    summary = " · ".join(f"{n} {k}" for k, n in counts.items() if n)
+    if sections:
+        shown = ", ".join(sections[:4]) + (f" +{len(sections) - 4} more" if len(sections) > 4 else "")
+        summary += f"\nIn: {escape(shown, quote=False)}"
+    page = _embed_images(page)
+    name = f'{re.sub(r"[^a-z0-9-]", "-", key.lstrip("/").lower())}-{datetime.now(timezone.utc):%Y%m%d-%H%M}.html'
+    send_document(f"{header}\n{summary}", name, page.encode("utf-8"), "text/html")
 
 
 def notify_deleted(url: str, title: str, source: str) -> None:
@@ -326,9 +797,8 @@ def fetch_zendesk_articles() -> list[dict]:
 
 
 def extract_support_content(body_html: str) -> tuple[str, str]:
-    """Strip HTML from a Zendesk article body. Returns (content_hash, content_text)."""
-    soup = BeautifulSoup(body_html or "", "lxml")
-    content_text = soup.get_text(separator="\n", strip=True)
+    """Render a Zendesk article body as a snapshot. Returns (content_hash, content_text)."""
+    content_text = html_to_md(BeautifulSoup(body_html or "", "lxml"))
     content_hash = hashlib.sha256(content_text.encode()).hexdigest()
     return content_hash, content_text
 
@@ -372,12 +842,19 @@ def check_support_articles(state: dict, baseline_mode: bool = False) -> None:
         content_hash, content_text = extract_support_content(article.get("body", ""))
 
         stored = state["support_articles"].get(article_id)
+        if stored is not None and stored.get("format") != CONTENT_FORMAT:
+            stored.update({"title": title, "html_url": html_url, "content_hash": content_hash,
+                           "content_text": content_text, "format": CONTENT_FORMAT})
+            log.info("(Support Center) Snapshot upgraded to %s: %s", CONTENT_FORMAT, article_id)
+            counts["unchanged"] += 1
+            continue
         if stored is None:
             state["support_articles"][article_id] = {
                 "title": title,
                 "html_url": html_url,
                 "content_hash": content_hash,
                 "content_text": content_text,
+                "format": CONTENT_FORMAT,
                 "first_seen": now,
                 "last_changed": now,
             }
@@ -393,7 +870,8 @@ def check_support_articles(state: dict, baseline_mode: bool = False) -> None:
                 "content_text": content_text,
                 "last_changed": now,
             })
-            notify_edited(html_url, title, old_text, content_text, "Support Center", f"support-{article_id}")
+            notify_edited(html_url, title, old_text, content_text, "Support Center", f"support-{article_id}",
+                          old_title=stored.get("title", ""))
             counts["edited"] += 1
         else:
             log.debug("(Support Center) No change: %s", article_id)
@@ -854,11 +1332,17 @@ def _process_article(slug: str, title: str, content_hash: str, content_text: str
     """Compare pre-fetched article content against state, notify if changed, update state.
     Runs in the main thread. Returns 'new', 'edited', or 'unchanged'."""
     stored = state["articles"].get(slug)
+    if stored is not None and stored.get("format") != CONTENT_FORMAT:
+        stored.update({"title": title, "content_hash": content_hash, "content_text": content_text,
+                       "format": CONTENT_FORMAT})
+        log.info("(News Blog) Snapshot upgraded to %s: %s", CONTENT_FORMAT, slug)
+        return "unchanged"
     if stored is None:
         state["articles"][slug] = {
             "title": title,
             "content_hash": content_hash,
             "content_text": content_text,
+            "format": CONTENT_FORMAT,
             "first_seen": now,
             "last_changed": now,
         }
@@ -866,14 +1350,14 @@ def _process_article(slug: str, title: str, content_hash: str, content_text: str
             notify_new(f"{BASE_URL}{slug}", title, "Ingress News")
         return "new"
     elif stored["content_hash"] != content_hash:
-        old_text = stored.get("content_text", "")
+        old_text, old_title = stored.get("content_text", ""), stored.get("title", "")
         state["articles"][slug].update({
             "title": title,
             "content_hash": content_hash,
             "content_text": content_text,
             "last_changed": now,
         })
-        notify_edited(f"{BASE_URL}{slug}", title, old_text, content_text, "Ingress News", slug)
+        notify_edited(f"{BASE_URL}{slug}", title, old_text, content_text, "Ingress News", slug, old_title=old_title)
         return "edited"
     else:
         log.debug("(News Blog) No change: %s", slug)
@@ -944,6 +1428,7 @@ def run() -> None:
     suspects = [
         slug for slug, (_, content_hash, _) in fetched.items()
         if content_hash and slug in state["articles"]
+        and state["articles"][slug].get("format") == CONTENT_FORMAT  # old snapshots are just upgraded
         and state["articles"][slug]["content_hash"] != content_hash
     ]
     if suspects:

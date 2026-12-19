@@ -45,14 +45,15 @@ assert any("noarticle" in p.name for p in checker.DEBUG_DIR.iterdir())
 
 # Full run: a change that doesn't survive the confirmation re-fetch is not notified
 sent = []
-checker.notify_edited = lambda *a: sent.append(a)
+checker.notify_edited = lambda *a, **k: sent.append(a)
 checker.crawl_listing = lambda full: (["/news/x"], 1)
 for name in ("check_support_articles", "check_app_store", "check_events", "check_shop", "check_betaspike"):
     setattr(checker, name, lambda *a: None)
 checker.STATE_FILE = Path(tempfile.mkdtemp()) / "state.json"
 _, h_full, t_full = checker.extract_content(FULL)
 state = {"last_full_scan": None, "articles": {"/news/x": {"title": "T", "content_hash": h_full,
-                                                          "content_text": t_full}}}
+                                                          "content_text": t_full,
+                                                          "format": checker.CONTENT_FORMAT}}}
 checker.save_state(state)
 
 shorter = FULL.replace("The end.", "The en")  # complete page, different content
